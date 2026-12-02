@@ -1639,13 +1639,19 @@ TEST_P(TCPSocketPairTest, WaitTillTimeoutWithCorkOption) {
               SyscallSucceedsWithValue(sizeof(buf)));
 }
 
-// Test that a blocking recv returns 0, not EAGAIN, when another thread shuts
-// the socket down for reading while the recv starts.
+// Test that a blocking recv returns 0 when another thread shuts the socket
+// down for reading while the recv starts.
 TEST_P(TCPSocketPairTest, ShutdownRdRacingWithBlockingRecv) {
   const DisableSave disable_save;  // Timing-related.
   constexpr int kIterations = 500;
   for (int i = 0; i < kIterations; i++) {
     auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+    // With a timeout, a recv that the shutdown does not wake fails with
+    // EAGAIN instead of blocking the test.
+    const timeval timeout = absl::ToTimeval(absl::Seconds(5));
+    ASSERT_THAT(setsockopt(sockets->first_fd(), SOL_SOCKET, SO_RCVTIMEO,
+                           &timeout, sizeof(timeout)),
+                SyscallSucceeds());
     std::atomic<bool> started(false);
     ScopedThread t([&] {
       started.store(true);

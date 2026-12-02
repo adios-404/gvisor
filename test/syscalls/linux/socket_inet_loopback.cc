@@ -647,8 +647,8 @@ TEST_P(SocketInetLoopbackTest, TCPUnblockWaitOnLocalRdHUp) {
       absl::SleepFor(absl::Milliseconds(50));
     }
 
-    // Shutdown read, once t1 has set accepted.
-    accepted_set.WaitForNotification();
+    // Shut down for reading once t1 has set accepted.
+    ASSERT_TRUE(accepted_set.WaitForNotificationWithTimeout(absl::Seconds(30)));
     ASSERT_THAT(shutdown(accepted.get(), SHUT_RD), SyscallSucceeds());
   });
   t1.Join();

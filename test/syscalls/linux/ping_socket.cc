@@ -19,6 +19,7 @@
 #include <netinet/ip_icmp.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -124,6 +125,38 @@ TEST_P(PingSocketPayloadTest, PayloadTooLarge) {
 
 INSTANTIATE_TEST_SUITE_P(IP, PingSocketPayloadTest,
                          ::testing::Values(AF_INET, AF_INET6));
+
+TEST(PingSocket, BlockingReadAfterReadShutdown) {
+  PosixErrorOr<FileDescriptor> result =
+      Socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+  if (!result.ok()) {
+    int errno_value = result.error().errno_value();
+    ASSERT_EQ(errno_value, EACCES) << strerror(errno_value);
+    GTEST_SKIP() << "ping socket not supported";
+  }
+  FileDescriptor& ping = result.ValueOrDie();
+
+  const sockaddr_in kAddr = {
+      .sin_family = AF_INET,
+      .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)},
+  };
+  ASSERT_THAT(connect(ping.get(), reinterpret_cast<const sockaddr*>(&kAddr),
+                      sizeof(kAddr)),
+              SyscallSucceeds());
+  // With a timeout, a read that waits fails with EAGAIN instead of blocking
+  // the test.
+  const timeval kTimeout = {.tv_sec = 5, .tv_usec = 0};
+  ASSERT_THAT(setsockopt(ping.get(), SOL_SOCKET, SO_RCVTIMEO, &kTimeout,
+                         sizeof(kTimeout)),
+              SyscallSucceeds());
+  ASSERT_THAT(shutdown(ping.get(), SHUT_RD), SyscallSucceeds());
+
+  char buf[64];
+  EXPECT_THAT(RetryEINTR(recv)(ping.get(), buf, sizeof(buf), 0),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(RetryEINTR(read)(ping.get(), buf, sizeof(buf)),
+              SyscallSucceedsWithValue(0));
+}
 
 TEST(PingSocket, ReceiveTOS) {
   PosixErrorOr<FileDescriptor> result =

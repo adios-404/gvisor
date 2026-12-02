@@ -1282,6 +1282,10 @@ TEST_P(UdpSocketTest, ReadShutdown) {
 
   EXPECT_THAT(recv(sock_.get(), received, sizeof(received), 0),
               SyscallSucceedsWithValue(0));
+  EXPECT_THAT(read(sock_.get(), received, sizeof(received)),
+              SyscallSucceedsWithValue(0));
+  struct iovec iov = {.iov_base = received, .iov_len = sizeof(received)};
+  EXPECT_THAT(readv(sock_.get(), &iov, 1), SyscallSucceedsWithValue(0));
 }
 
 TEST_P(UdpSocketTest, ReadShutdownDifferentThread) {
@@ -1307,6 +1311,63 @@ TEST_P(UdpSocketTest, ReadShutdownDifferentThread) {
 
   EXPECT_THAT(RetryEINTR(recv)(sock_.get(), received, sizeof(received), 0),
               SyscallSucceedsWithValue(0));
+}
+
+TEST_P(UdpSocketTest, ReadShutdownDifferentThreadWakesRead) {
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+  // With a timeout, a read that the shutdown does not wake fails with EAGAIN
+  // instead of blocking the test.
+  const timeval timeout = absl::ToTimeval(absl::Seconds(5));
+  ASSERT_THAT(setsockopt(sock_.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                         sizeof(timeout)),
+              SyscallSucceeds());
+
+  ScopedThread t([&] {
+    absl::SleepFor(absl::Milliseconds(200));
+    EXPECT_THAT(shutdown(sock_.get(), SHUT_RD), SyscallSucceeds());
+  });
+  char received[512] = {};
+  EXPECT_THAT(RetryEINTR(read)(sock_.get(), received, sizeof(received)),
+              SyscallSucceedsWithValue(0));
+  t.Join();
+}
+
+// A read that must not wait fails with EWOULDBLOCK after a read shutdown.
+TEST_P(UdpSocketTest, ReadShutdownNonblockingRead) {
+  // Netstack returns 0 from read(2) and readv(2) here.
+  SKIP_IF(IsRunningOnGvisor() && !IsRunningWithHostinet());
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+  ASSERT_THAT(shutdown(sock_.get(), SHUT_RD), SyscallSucceeds());
+
+  char received[512] = {};
+  struct iovec iov = {.iov_base = received, .iov_len = sizeof(received)};
+
+  // With a negative receive timeout, a read does not wait.
+  const timeval negative_timeout = {.tv_sec = -1, .tv_usec = 0};
+  ASSERT_THAT(setsockopt(sock_.get(), SOL_SOCKET, SO_RCVTIMEO,
+                         &negative_timeout, sizeof(negative_timeout)),
+              SyscallSucceeds());
+  EXPECT_THAT(recv(sock_.get(), received, sizeof(received), 0),
+              SyscallFailsWithErrno(EWOULDBLOCK));
+  EXPECT_THAT(read(sock_.get(), received, sizeof(received)),
+              SyscallFailsWithErrno(EWOULDBLOCK));
+  EXPECT_THAT(readv(sock_.get(), &iov, 1), SyscallFailsWithErrno(EWOULDBLOCK));
+
+  const timeval no_timeout = {};
+  ASSERT_THAT(setsockopt(sock_.get(), SOL_SOCKET, SO_RCVTIMEO, &no_timeout,
+                         sizeof(no_timeout)),
+              SyscallSucceeds());
+  int opts = 0;
+  ASSERT_THAT(opts = fcntl(sock_.get(), F_GETFL), SyscallSucceeds());
+  ASSERT_THAT(fcntl(sock_.get(), F_SETFL, opts | O_NONBLOCK),
+              SyscallSucceeds());
+  EXPECT_THAT(recv(sock_.get(), received, sizeof(received), 0),
+              SyscallFailsWithErrno(EWOULDBLOCK));
+  EXPECT_THAT(read(sock_.get(), received, sizeof(received)),
+              SyscallFailsWithErrno(EWOULDBLOCK));
+  EXPECT_THAT(readv(sock_.get(), &iov, 1), SyscallFailsWithErrno(EWOULDBLOCK));
 }
 
 TEST_P(UdpSocketTest, WriteShutdown) {
@@ -2517,9 +2578,6 @@ TEST_P(UdpSocketTest, ReadShutdownOnBoundSocket) {
 }
 
 TEST_P(UdpSocketTest, ReconnectDoesNotClearReadShutdown) {
-  // TODO(gvisor.dev/issue/1202): Reconnecting the UDP socket after shutdown
-  // fails on hostinet.
-  SKIP_IF(IsRunningWithHostinet());
   ASSERT_NO_ERRNO(BindLoopback());
   ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
   ASSERT_THAT(shutdown(sock_.get(), SHUT_RD), SyscallSucceeds());
@@ -2530,6 +2588,45 @@ TEST_P(UdpSocketTest, ReconnectDoesNotClearReadShutdown) {
 
   EXPECT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
   EXPECT_THAT(recv(sock_.get(), received, sizeof(received), 0),
+              SyscallSucceedsWithValue(0));
+}
+
+TEST_P(UdpSocketTest, DisconnectDoesNotClearReadShutdown) {
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+  ASSERT_THAT(shutdown(sock_.get(), SHUT_RD), SyscallSucceeds());
+  // With a timeout, a read that waits fails with EAGAIN instead of blocking
+  // the test.
+  const timeval timeout = absl::ToTimeval(absl::Seconds(5));
+  ASSERT_THAT(setsockopt(sock_.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                         sizeof(timeout)),
+              SyscallSucceeds());
+
+  Disconnect(sock_.get());
+  char received[512] = {};
+  EXPECT_THAT(RetryEINTR(recv)(sock_.get(), received, sizeof(received), 0),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(RetryEINTR(read)(sock_.get(), received, sizeof(received)),
+              SyscallSucceedsWithValue(0));
+}
+
+// shutdown(SHUT_RD) on an unconnected socket fails, but still shuts the socket
+// down for reading.
+TEST_P(UdpSocketTest, FailedReadShutdownStillShutsDownReading) {
+  // Netstack does not shut the socket down for reading here.
+  SKIP_IF(IsRunningOnGvisor() && !IsRunningWithHostinet());
+  // With a timeout, a read that waits fails with EAGAIN instead of blocking
+  // the test.
+  const timeval timeout = absl::ToTimeval(absl::Seconds(5));
+  ASSERT_THAT(setsockopt(sock_.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                         sizeof(timeout)),
+              SyscallSucceeds());
+  ASSERT_THAT(shutdown(sock_.get(), SHUT_RD), SyscallFailsWithErrno(ENOTCONN));
+
+  char received[512] = {};
+  EXPECT_THAT(RetryEINTR(recv)(sock_.get(), received, sizeof(received), 0),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(RetryEINTR(read)(sock_.get(), received, sizeof(received)),
               SyscallSucceedsWithValue(0));
 }
 

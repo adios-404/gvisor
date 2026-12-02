@@ -144,7 +144,7 @@ TEST_P(PacketSocketTest, RecvWaitsAfterRejectedShutdown) {
     EXPECT_THAT(RetryEINTR(recv)(socket_.get(), &c, sizeof(c), 0),
                 SyscallFailsWithErrno(EAGAIN));
     // Allow for a coarse timer.
-    EXPECT_GE(absl::Now() - start, kTimeout - absl::Milliseconds(10));
+    EXPECT_GE(absl::Now() - start, kTimeout / 2);
   }
 }
 

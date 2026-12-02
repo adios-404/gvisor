@@ -143,8 +143,10 @@ type Socket struct {
 	// handle blocking behavior independently in the sentry.
 	fd int `state:"nosave"`
 
-	// recvClosed indicates that the socket has been shutdown for reading
-	// (SHUT_RD or SHUT_RDWR). RecvMsg uses it only for non-stream sockets.
+	// recvClosed is true if an AF_INET or AF_INET6 datagram or raw socket has
+	// been shut down for reading (SHUT_RD or SHUT_RDWR). A blocking read that
+	// finds no data then returns 0 instead of waiting. It is always false for
+	// stream and packet sockets.
 	//
 	// +checkatomic
 	recvClosed atomicbitops.Bool
@@ -231,6 +233,18 @@ func (s *Socket) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.Read
 	reader := hostfd.GetReadWriterAt(int32(s.fd), -1, opts.Flags)
 	defer hostfd.PutReadWriterAt(reader)
 	n, err := dst.CopyOutFrom(ctx, reader)
+	// Are we closed for reading, and would the read otherwise wait (no
+	// O_NONBLOCK and no negative receive timeout)? The host socket returns
+	// EAGAIN with nothing queued, where a blocking read on Linux returns 0.
+	// A datagram can arrive after the read above and before the shutdown, so
+	// read once more, and return that datagram or 0.
+	if linuxerr.Equals(linuxerr.ErrWouldBlock, err) && s.recvClosed.Load() &&
+		s.vfsfd.StatusFlags()&linux.O_NONBLOCK == 0 && s.RecvTimeout() >= 0 {
+		n, err = dst.CopyOutFrom(ctx, reader)
+		if linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+			err = nil
+		}
+	}
 	return int64(n), err
 }
 
@@ -583,10 +597,13 @@ func (s *Socket) Shutdown(_ *kernel.Task, how int) *syserr.Error {
 	}
 	switch how {
 	case unix.SHUT_RD, unix.SHUT_RDWR:
-		// Mark the socket as closed for reading. Not a packet socket: Linux
-		// doesn't support shutdown on those (sock_no_shutdown), so the host
-		// call below fails with EOPNOTSUPP and a recv still waits for data.
-		if s.family != linux.AF_PACKET {
+		// Only datagram and raw IP sockets use recvClosed: after a read
+		// shutdown, their host socket returns EAGAIN, not 0, to a read that
+		// finds no data. A stream socket's host socket returns 0 itself, and
+		// connect(AF_UNSPEC) clears its read shutdown. A packet socket doesn't
+		// support shutdown: the host call below fails with EOPNOTSUPP, and a
+		// read still waits for data.
+		if s.stype != linux.SOCK_STREAM && s.family != linux.AF_PACKET {
 			s.recvClosed.Store(true)
 		}
 		fallthrough
@@ -688,14 +705,12 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 			if n != 0 {
 				panic(fmt.Sprintf("CopyOutFrom: got (%d, %v), wanted (0, %v)", n, err, err))
 			}
-			// Is a non-stream socket closed for reading? No sense in waiting if
-			// so. Its host socket returns EAGAIN with nothing queued, where a
-			// blocking recv on Linux returns 0, so read once more for anything
-			// still queued, then return 0. A stream socket needs no such case:
-			// its host socket returns 0 itself, and also tracks
-			// connect(AF_UNSPEC) clearing the shutdown, which recvClosed does
-			// not.
-			if s.stype != linux.SOCK_STREAM && s.recvClosed.Load() {
+			// Are we closed for reading? No sense in waiting if so. The host
+			// socket returns EAGAIN with nothing queued, where a blocking recv
+			// on Linux returns 0. A datagram can arrive after the last read and
+			// before the shutdown, so read once more, and return that datagram
+			// or 0.
+			if s.recvClosed.Load() {
 				n, err = copyToDst()
 				if linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
 					err = nil
