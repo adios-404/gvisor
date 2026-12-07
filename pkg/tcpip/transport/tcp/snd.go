@@ -138,6 +138,12 @@ type sender struct {
 	// the first segment that was retransmitted due to RTO expiration.
 	firstRetransmittedSegXmitTime tcpip.MonotonicTime
 
+	// windowRestartTime is the time up to which idle time has already
+	// reduced the congestion window.
+	//
+	// +checklocks:ep.mu
+	windowRestartTime tcpip.MonotonicTime
+
 	// zeroWindowProbing is set if the sender is currently probing
 	// for zero receive window.
 	zeroWindowProbing bool `state:"nosave"`
@@ -1130,6 +1136,35 @@ func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
 	}
 }
 
+// restartWindow reduces the congestion window if the sender has sent nothing
+// for longer than the RTO. It first raises ssthresh to at least three quarters
+// of the window, so that slow start can quickly regain most of it. Then it
+// halves the window once for each RTO, or part of an RTO, of idle time after
+// the first, but not below the initial window. RFC 2861 section 3.1 describes
+// this decay.
+//
+// +checklocks:s.ep.mu
+func (s *sender) restartWindow() {
+	// sendData also runs for received segments when there is nothing to
+	// send. Do not count idle time again that an earlier call used.
+	start := s.LastSendTime
+	if start.Before(s.windowRestartTime) {
+		start = s.windowRestartTime
+	}
+	idle := s.ep.stack.Clock().NowMonotonic().Sub(start)
+	if idle <= s.RTO {
+		return
+	}
+	s.Ssthresh = max(s.Ssthresh, s.SndCwnd/2+s.SndCwnd/4)
+	for idle -= s.RTO; idle > 0 && s.SndCwnd > InitialCwnd; idle -= s.RTO {
+		s.SndCwnd /= 2
+		start = start.Add(s.RTO)
+	}
+	s.windowRestartTime = start
+	s.SndCwnd = max(s.SndCwnd, InitialCwnd)
+	s.cc.HandleWindowRestart()
+}
+
 // sendData sends new data segments. It is called when data becomes available or
 // when the send window opens up.
 // +checklocks:s.ep.mu
@@ -1141,15 +1176,11 @@ func (s *sender) sendData() {
 	}
 	end := s.SndUna.Add(s.SndWnd)
 
-	// Reduce the congestion window to min(IW, cwnd) per RFC 5681, page 10.
-	// "A TCP SHOULD set cwnd to no more than RW before beginning
-	// transmission if the TCP has not sent data in the interval exceeding
-	// the retrasmission timeout."
-	if !s.FastRecovery.Active && s.state != tcpip.RTORecovery && s.ep.stack.Clock().NowMonotonic().Sub(s.LastSendTime) > s.RTO {
-		if s.SndCwnd > InitialCwnd {
-			s.SndCwnd = InitialCwnd
-			s.cc.HandleWindowRestart()
-		}
+	// RFC 5681 section 4.1 reduces cwnd to min(IW, cwnd) if the sender has
+	// sent nothing for longer than the RTO. Decay it instead, and only when
+	// no data is in flight.
+	if s.SndCwnd > InitialCwnd && s.SndUna == s.SndNxt && !s.FastRecovery.Active && s.state != tcpip.RTORecovery {
+		s.restartWindow()
 	}
 
 	var dataSent bool

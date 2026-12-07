@@ -163,6 +163,286 @@ func testCubicWindowGrowthAfterPacketLoss(t *testing.T, recovery string, segment
 	}
 }
 
+// windowRestartTester drives a connection whose application writes exactly
+// one window at a time, so that the sender is limited by its window and has
+// nothing queued once the window is acknowledged.
+type windowRestartTester struct {
+	t     *testing.T
+	c     *context.Context
+	clock *faketime.ManualClock
+	data  []byte
+	// written counts bytes the application wrote, and sent bytes the
+	// endpoint sent for the first time.
+	written, sent int
+}
+
+const (
+	windowRestartSegmentBytes = 32
+	windowRestartRTT          = 100 * time.Millisecond
+	windowRestartRcvWnd       = 30000
+)
+
+func newWindowRestartTester(t *testing.T, cc string) *windowRestartTester {
+	clock := faketime.NewManualClock()
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      header.TCPMinimumSize + header.IPv4MinimumSize + windowRestartSegmentBytes,
+		Clock:    clock,
+	})
+	t.Cleanup(c.Cleanup)
+	opt := tcpip.CongestionControlOption(cc)
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+		t.Fatalf("SetTransportProtocolOption(%d, &%T(%s)): %s", tcp.ProtocolNumber, opt, opt, err)
+	}
+	c.CreateConnected(789, windowRestartRcvWnd, -1)
+	data := make([]byte, 256<<10)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	return &windowRestartTester{t: t, c: c, clock: clock, data: data}
+}
+
+func (r *windowRestartTester) info() tcpip.TCPInfoOption {
+	r.t.Helper()
+	var info tcpip.TCPInfoOption
+	if err := r.c.EP.GetSockOpt(&info); err != nil {
+		r.t.Fatalf("GetSockOpt(TCPInfoOption): %s", err)
+	}
+	return info
+}
+
+// write has the application write n segments.
+func (r *windowRestartTester) write(n int) {
+	r.t.Helper()
+	b := n * windowRestartSegmentBytes
+	if r.written+b > len(r.data) {
+		r.t.Fatalf("test needs more than %d bytes of data", len(r.data))
+	}
+	if got, err := r.c.EP.Write(bytes.NewReader(r.data[r.written:r.written+b]), tcpip.WriteOptions{}); err != nil || got != int64(b) {
+		r.t.Fatalf("Write: got (%d, %v), want (%d, nil)", got, err, b)
+	}
+	r.written += b
+}
+
+// receive checks the next n new segments.
+func (r *windowRestartTester) receive(n int) {
+	r.t.Helper()
+	for range n {
+		r.c.ReceiveAndCheckPacket(r.data, r.sent, windowRestartSegmentBytes)
+		r.sent += windowRestartSegmentBytes
+	}
+}
+
+// flight returns the number of segments sent and not yet received, without
+// waiting for more.
+func (r *windowRestartTester) flight() int {
+	n := 0
+	for {
+		pkt := r.c.GetPacketNonBlocking()
+		if pkt == nil {
+			return n
+		}
+		r.sent += len(header.TCP(header.IPv4(pkt.AsSlice()).Payload()).Payload())
+		pkt.Release()
+		n++
+	}
+}
+
+// ack acknowledges the first acked bytes with a receive window of wnd bytes,
+// and waits until the endpoint has processed the ACK.
+func (r *windowRestartTester) ack(acked int, wnd seqnum.Size) {
+	r.c.SendPacket(nil, &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: r.c.Port,
+		Flags:   header.TCPFlagAck,
+		SeqNum:  790,
+		AckNum:  r.c.IRS.Add(1 + seqnum.Size(acked)),
+		RcvWnd:  wnd,
+	})
+	r.c.Stack().Pause()
+	r.c.Stack().Resume()
+}
+
+// round sends one window and acknowledges all of it one RTT later.
+func (r *windowRestartTester) round() {
+	r.t.Helper()
+	w := int(r.info().SndCwnd)
+	r.write(w)
+	r.receive(w)
+	r.clock.Advance(windowRestartRTT)
+	r.ack(r.sent, windowRestartRcvWnd)
+}
+
+// grow increases cwnd to at least cwnd. If loss is set, it first loses a
+// segment, so that fast recovery leaves ssthresh far below the window.
+func (r *windowRestartTester) grow(loss bool, cwnd int) {
+	r.t.Helper()
+	r.round()
+	if loss {
+		lost := r.sent
+		w := int(r.info().SndCwnd)
+		r.write(w)
+		r.receive(w)
+		r.clock.Advance(windowRestartRTT)
+		for range 3 {
+			r.ack(lost, windowRestartRcvWnd)
+		}
+		r.c.ReceiveAndCheckPacket(r.data, lost, windowRestartSegmentBytes)
+		r.ack(r.sent, windowRestartRcvWnd)
+	}
+	const maxRounds = 200
+	for i := 0; int(r.info().SndCwnd) < cwnd; i++ {
+		if i == maxRounds {
+			r.t.Fatalf("cwnd = %d after %d windows, want at least %d", r.info().SndCwnd, maxRounds, cwnd)
+		}
+		r.round()
+	}
+}
+
+// TestWindowRestartAfterIdle checks the window with which a sender resumes
+// after sending nothing for longer than the retransmission timeout.
+func TestWindowRestartAfterIdle(t *testing.T) {
+	for _, cc := range []string{"reno", "cubic"} {
+		for _, test := range []struct {
+			name string
+			// noLoss grows the window in slow start only, so ssthresh keeps
+			// its initial value.
+			noLoss bool
+			// updateRTOs, if not zero, is when the peer updates its receive
+			// window, in RTOs after the last send.
+			updateRTOs float64
+			// writeRTOs is when the application writes again, in RTOs after
+			// the last send.
+			writeRTOs float64
+			// halvings is how many times the window is halved, but not below
+			// the initial window. Zero means that it is not restarted.
+			halvings int
+		}{
+			{name: "one_rto", writeRTOs: 1},
+			{name: "one_and_a_half_rtos", writeRTOs: 1.5, halvings: 1},
+			{name: "two_rtos", writeRTOs: 2, halvings: 1},
+			{name: "two_and_a_half_rtos", writeRTOs: 2.5, halvings: 2},
+			{name: "hundred_rtos", writeRTOs: 100, halvings: 99},
+			{name: "no_loss", noLoss: true, writeRTOs: 1.5, halvings: 1},
+			{name: "window_update_then_write", updateRTOs: 1.5, writeRTOs: 1.5, halvings: 1},
+			// The update must not restart the count of idle RTOs.
+			{name: "window_update_then_later_write", updateRTOs: 1.5, writeRTOs: 2.5, halvings: 2},
+		} {
+			t.Run(fmt.Sprintf("%s/%s", cc, test.name), func(t *testing.T) {
+				r := newWindowRestartTester(t, cc)
+				r.grow(!test.noLoss, 8*tcp.InitialCwnd)
+				before := r.info()
+				w := int(before.SndCwnd)
+				if !test.noLoss && before.SndSsthresh*4 >= before.SndCwnd*3 {
+					t.Fatalf("ssthresh = %d, want below three quarters of cwnd %d", before.SndSsthresh, before.SndCwnd)
+				}
+				rto := func(n float64) time.Duration {
+					return time.Duration(n * float64(before.RTO))
+				}
+
+				// The last window was sent one RTT ago.
+				elapsed := windowRestartRTT
+				if test.updateRTOs != 0 {
+					r.clock.Advance(rto(test.updateRTOs) - elapsed)
+					elapsed = rto(test.updateRTOs)
+					r.ack(r.sent, windowRestartRcvWnd+1000)
+				}
+				r.clock.Advance(rto(test.writeRTOs) - elapsed)
+				r.write(2 * w)
+
+				// Keep three quarters of the window in ssthresh, so that slow
+				// start quickly regains most of it.
+				wantCwnd, wantSsthresh := w, before.SndSsthresh
+				if test.halvings > 0 {
+					for range test.halvings {
+						wantCwnd = max(wantCwnd/2, tcp.InitialCwnd)
+					}
+					wantSsthresh = max(wantSsthresh, uint32(w/2+w/4))
+				}
+				if got := r.flight(); got != wantCwnd {
+					t.Errorf("first flight = %d segments, want %d (window before = %d)", got, wantCwnd, w)
+				}
+				after := r.info()
+				if got := int(after.SndCwnd); got != wantCwnd {
+					t.Errorf("cwnd = %d, want %d (window before = %d)", got, wantCwnd, w)
+				}
+				if got := after.SndSsthresh; got != wantSsthresh {
+					t.Errorf("ssthresh = %d, want %d (window before = %d, ssthresh before = %d)", got, wantSsthresh, w, before.SndSsthresh)
+				}
+				if test.halvings == 0 {
+					return
+				}
+				// Acknowledging the first flight grows the window in slow start.
+				r.clock.Advance(windowRestartRTT)
+				r.ack(r.sent, windowRestartRcvWnd)
+				if got, want := r.info().SndCwnd, min(2*after.SndCwnd, after.SndSsthresh); got != want {
+					t.Errorf("cwnd after one RTT = %d, want %d", got, want)
+				}
+			})
+		}
+	}
+}
+
+// TestWindowRestartWithDataInFlight checks that a sender does not restart its
+// window while ACKs for its data are still arriving, even if it sent nothing
+// for longer than the retransmission timeout.
+func TestWindowRestartWithDataInFlight(t *testing.T) {
+	for _, cc := range []string{"reno", "cubic"} {
+		t.Run(cc, func(t *testing.T) {
+			r := newWindowRestartTester(t, cc)
+			r.grow(true, 4*tcp.InitialCwnd)
+			before := r.info()
+			w := int(before.SndCwnd)
+			r.write(w)
+			r.receive(w)
+			// Acknowledging half the window restarts the retransmission timer.
+			r.clock.Advance(before.RTO / 2)
+			r.ack(r.sent-w/2*windowRestartSegmentBytes, windowRestartRcvWnd)
+			mid := r.info()
+			// More than an RTO after the last send, but before the timer
+			// expires, acknowledge one more segment.
+			r.clock.Advance(mid.RTO - before.RTO/4)
+			r.ack(r.sent-(w/2-1)*windowRestartSegmentBytes, windowRestartRcvWnd)
+			after := r.info()
+			if after.SndCwnd < mid.SndCwnd || after.SndSsthresh != before.SndSsthresh {
+				t.Errorf("cwnd, ssthresh = %d, %d, want at least %d and %d", after.SndCwnd, after.SndSsthresh, mid.SndCwnd, before.SndSsthresh)
+			}
+		})
+	}
+}
+
+// TestWindowRestartStartsCubicCurve checks that CUBIC starts a new curve when
+// the restarted window is still in congestion avoidance, so that the idle time
+// does not count toward its growth.
+func TestWindowRestartStartsCubicCurve(t *testing.T) {
+	r := newWindowRestartTester(t, "cubic")
+	// Lose the second segment of the first window, so that ssthresh ends up
+	// below the initial window.
+	r.write(tcp.InitialCwnd)
+	r.receive(tcp.InitialCwnd)
+	r.clock.Advance(windowRestartRTT)
+	for range 4 {
+		r.ack(windowRestartSegmentBytes, windowRestartRcvWnd)
+	}
+	r.c.ReceiveAndCheckPacket(r.data, windowRestartSegmentBytes, windowRestartSegmentBytes)
+	r.ack(r.sent, windowRestartRcvWnd)
+	r.grow(false, tcp.InitialCwnd+2)
+	before := r.info()
+	if w := int(before.SndCwnd); w > tcp.InitialCwnd*4/3 || int(before.SndSsthresh) > tcp.InitialCwnd*3/4 {
+		t.Fatalf("cwnd, ssthresh = %d, %d, want the restarted window in congestion avoidance", before.SndCwnd, before.SndSsthresh)
+	}
+	r.clock.Advance(time.Duration(1.5*float64(before.RTO)) - windowRestartRTT)
+	r.write(2 * int(before.SndCwnd))
+	if got, want := r.flight(), tcp.InitialCwnd; got != want {
+		t.Fatalf("first flight = %d segments, want %d", got, want)
+	}
+	r.clock.Advance(windowRestartRTT)
+	r.ack(r.sent, windowRestartRcvWnd)
+	if got, want := int(r.info().SndCwnd), tcp.InitialCwnd+1; got > want {
+		t.Errorf("cwnd after one RTT = %d, want at most %d", got, want)
+	}
+}
+
 // endpointTester provides helper functions to test a tcpip.Endpoint.
 type endpointTester struct {
 	ep tcpip.Endpoint

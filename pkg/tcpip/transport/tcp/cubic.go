@@ -354,10 +354,9 @@ func (c *cubicState) PostRecovery() {
 // +checklocks:c.s.ep.mu
 func (c *cubicState) HandleWindowRestart() {
 	if c.s.SndCwnd >= c.s.Ssthresh {
-		// Linux tcp_cwnd_restart() updates ssthresh and cubictcp_cwnd_event()
-		// shifts the epoch by the idle time on CA_EVENT_TX_START. Our sender
-		// leaves ssthresh unchanged; if still in congestion avoidance, start
-		// the curve at the reduced window instead (RFC 9438 section 5.8).
+		// If the reduced window is still in congestion avoidance, start the
+		// curve at that window, so that the idle time does not count toward
+		// its growth (RFC 9438 section 5.8).
 		c.enterCongestionAvoidance()
 	}
 }
