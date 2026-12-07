@@ -9765,6 +9765,93 @@ func TestSetRTO(t *testing.T) {
 	}
 }
 
+// TestRTOAllowsDelayedACK checks that the RTO is at least the minimum RTO
+// longer than the smoothed RTT, also when the RTT does not vary. A receiver
+// can delay its ACK for a single segment, and the delay must not cause a
+// retransmission.
+func TestRTOAllowsDelayedACK(t *testing.T) {
+	clock := faketime.NewManualClock()
+	c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU, Clock: clock})
+	defer c.Cleanup()
+	// Detect loss only with the retransmission timer, not with tail loss
+	// probes.
+	e2e.SetStackTCPRecovery(t, c, 0)
+	// The test context sets a large minimum RTO for real clocks. This test
+	// uses a manual clock, so use the default.
+	minRTO := tcpip.TCPMinRTOOption(tcp.MinRTO)
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &minRTO); err != nil {
+		t.Fatalf("SetTransportProtocolOption(%d, &%T(%d)): %s", tcp.ProtocolNumber, minRTO, minRTO, err)
+	}
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
+
+	const (
+		samples = 20
+		rtt     = 100 * time.Millisecond
+	)
+	data := make([]byte, samples+2)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	send := func(i int) {
+		t.Helper()
+		if _, err := c.EP.Write(bytes.NewReader(data[i:i+1]), tcpip.WriteOptions{}); err != nil {
+			t.Fatalf("Write failed: %s", err)
+		}
+		c.ReceiveAndCheckPacket(data, i, 1)
+	}
+	ack := func(i int) {
+		c.SendAck(seqnum.Value(context.TestInitialSequenceNumber).Add(1), i+1)
+		// Wait until the endpoint has processed the ACK.
+		c.Stack().Pause()
+		c.Stack().Resume()
+	}
+
+	// Take RTT samples that do not vary.
+	for i := range samples {
+		send(i)
+		clock.Advance(rtt)
+		ack(i)
+	}
+	var info tcpip.TCPInfoOption
+	if err := c.EP.GetSockOpt(&info); err != nil {
+		t.Fatalf("GetSockOpt(TCPInfoOption): %s", err)
+	}
+	rto := info.RTT + time.Duration(minRTO)
+
+	// The receiver delays its ACK for the next segment.
+	timeouts := c.Stack().Stats().TCP.Timeouts.Value()
+	send(samples)
+	clock.Advance(rto - time.Millisecond)
+	if b := c.GetPacketNonBlocking(); b != nil {
+		b.Release()
+		t.Errorf("segment retransmitted before its ACK, which arrives %s after it was sent", rto-time.Millisecond)
+	}
+	ack(samples)
+	if got := c.Stack().Stats().TCP.Timeouts.Value(); got != timeouts {
+		t.Errorf("got %d retransmission timeouts, want %d", got, timeouts)
+	}
+
+	// The next segment is lost. It is retransmitted after the RTO.
+	var after tcpip.TCPInfoOption
+	if err := c.EP.GetSockOpt(&after); err != nil {
+		t.Fatalf("GetSockOpt(TCPInfoOption): %s", err)
+	}
+	send(samples + 1)
+	clock.Advance(after.RTO - time.Nanosecond)
+	if b := c.GetPacketNonBlocking(); b != nil {
+		b.Release()
+		t.Errorf("segment retransmitted before %s", after.RTO)
+	}
+	clock.Advance(time.Nanosecond)
+	if !c.ReceiveNonBlockingAndCheckPacket(data, samples+1, 1) {
+		t.Errorf("segment not retransmitted after %s", after.RTO)
+	}
+
+	if info.RTO != rto {
+		t.Errorf("RTO = %s with a smoothed RTT of %s, want %s", info.RTO, info.RTT, rto)
+	}
+}
+
 func tcpRTOMinMax(t *testing.T, c *context.Context) (time.Duration, time.Duration) {
 	t.Helper()
 	var minOpt tcpip.TCPMinRTOOption

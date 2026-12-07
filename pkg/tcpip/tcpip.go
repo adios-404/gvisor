@@ -1406,8 +1406,9 @@ func (*TCPDeferAcceptOption) isGettableSocketOption() {}
 
 func (*TCPDeferAcceptOption) isSettableSocketOption() {}
 
-// TCPMinRTOOption is use by SetSockOpt/GetSockOpt to allow overriding
-// default MinRTO used by the Stack.
+// TCPMinRTOOption is used by SetSockOpt/GetSockOpt to allow overriding
+// default MinRTO used by the Stack. The retransmission timeout is at least
+// this much longer than the smoothed RTT, up to the maximum RTO.
 type TCPMinRTOOption time.Duration
 
 func (*TCPMinRTOOption) isGettableSocketOption() {}

@@ -28,7 +28,8 @@ import (
 )
 
 const (
-	// MinRTO is the minimum allowed value for the retransmit timeout.
+	// MinRTO is the default minimum time by which the retransmit timeout
+	// exceeds the smoothed RTT.
 	MinRTO = 200 * time.Millisecond
 
 	// MaxRTO is the maximum allowed value for the retransmit timeout.
@@ -165,7 +166,9 @@ type sender struct {
 	// section 2 of RFC 6298.
 	rtt rtt
 
-	// minRTO is the minimum permitted value for sender.rto.
+	// minRTO takes the place of the clock granularity G in RFC 6298 2.3: it
+	// is the minimum amount by which RTO exceeds SRTT before the maxRTO
+	// limit. It is also the minimum RTO.
 	minRTO time.Duration
 
 	// maxRTO is the maximum permitted value for sender.rto.
@@ -533,12 +536,13 @@ func (s *sender) updateRTO(rtt time.Duration) {
 		s.rtt.TCPRTTState.SRTT = MinSRTT
 	}
 
-	s.RTO = s.rtt.TCPRTTState.SRTT + 4*s.rtt.TCPRTTState.RTTVar
+	// RFC 6298 2.3: RTO <- SRTT + max (G, K*RTTVAR), with the minimum RTO
+	// in place of the clock granularity G. Thus the RTO is at least the
+	// minimum RTO more than SRTT, even when the RTT does not change. This
+	// allows the peer to delay its ACK for a single segment.
+	s.RTO = s.rtt.TCPRTTState.SRTT + max(4*s.rtt.TCPRTTState.RTTVar, s.minRTO)
 	s.RTTState = s.rtt.TCPRTTState
 	s.rtt.Unlock()
-	if s.RTO < s.minRTO {
-		s.RTO = s.minRTO
-	}
 	if s.RTO > s.maxRTO {
 		s.RTO = s.maxRTO
 	}
