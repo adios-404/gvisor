@@ -3455,6 +3455,325 @@ func TestZeroWindowSend(t *testing.T) {
 	})
 }
 
+// TestZeroWindowProbesKeepRTO checks that probing a closed window backs off
+// only the probe interval. Data lost right after the window opens must be
+// retransmitted one RTO after it was sent, not after the last probe interval.
+func TestZeroWindowProbesKeepRTO(t *testing.T) {
+	clock := faketime.NewManualClock()
+	c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU, Clock: clock})
+	defer c.Cleanup()
+	// The test context sets a large minimum RTO for real clocks. This test
+	// uses a manual clock, so use the default.
+	minRTO := tcpip.TCPMinRTOOption(tcp.MinRTO)
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &minRTO); err != nil {
+		t.Fatalf("SetTransportProtocolOption(%d, &%T(%d)): %s", tcp.ProtocolNumber, minRTO, minRTO, err)
+	}
+
+	const rcvWnd = 30000
+	c.CreateConnected(context.TestInitialSequenceNumber, rcvWnd, -1 /* epRcvBuf */)
+	iss := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+	data := []byte{1, 2, 3, 4}
+	write := func(p []byte) {
+		t.Helper()
+		if _, err := c.EP.Write(bytes.NewReader(p), tcpip.WriteOptions{}); err != nil {
+			t.Fatalf("Write failed: %s", err)
+		}
+	}
+	ack := func(acked int, wnd seqnum.Size) {
+		c.SendPacket(nil, &context.Headers{
+			SrcPort: context.TestPort,
+			DstPort: c.Port,
+			Flags:   header.TCPFlagAck,
+			SeqNum:  iss,
+			AckNum:  c.IRS.Add(1 + seqnum.Size(acked)),
+			RcvWnd:  wnd,
+		})
+		// Wait until the endpoint has processed the ACK.
+		c.Stack().Pause()
+		c.Stack().Resume()
+	}
+	// probe checks that the next probe comes after interval, and
+	// acknowledges it with the window still closed.
+	probe := func(acked int, interval time.Duration) {
+		t.Helper()
+		clock.Advance(interval - time.Nanosecond)
+		if b := c.GetPacketNonBlocking(); b != nil {
+			b.Release()
+			t.Fatalf("probe sent before %s", interval)
+		}
+		clock.Advance(time.Nanosecond)
+		b := c.GetPacketNonBlocking()
+		if b == nil {
+			t.Fatalf("no probe after %s", interval)
+		}
+		checker.IPv4(t, b,
+			checker.PayloadLen(header.TCPMinimumSize+1),
+			checker.TCP(
+				checker.DstPort(context.TestPort),
+				checker.TCPSeqNum(uint32(c.IRS.Add(seqnum.Size(acked)))),
+				checker.TCPAckNum(uint32(iss)),
+				checker.TCPFlagsMatch(header.TCPFlagAck, ^header.TCPFlagPsh),
+			),
+		)
+		b.Release()
+		ack(acked, 0)
+	}
+
+	// Take an RTT sample from the first byte, whose ACK closes the window.
+	write(data[:1])
+	c.ReceiveAndCheckPacket(data, 0, 1)
+	clock.Advance(100 * time.Millisecond)
+	ack(1, 0)
+	var info tcpip.TCPInfoOption
+	if err := c.EP.GetSockOpt(&info); err != nil {
+		t.Fatalf("GetSockOpt(TCPInfoOption): %s", err)
+	}
+	rto := info.RTO
+
+	// The second byte waits for the window. The interval between probes
+	// doubles after each probe, also when the application writes more.
+	write(data[1:2])
+	interval := rto
+	for i := 1; i <= 5; i++ {
+		probe(1, interval)
+		if i == 3 {
+			write(data[2:3])
+		}
+		interval *= 2
+	}
+
+	// Open the window. The second and third bytes are sent and lost. They
+	// must be retransmitted one RTO later.
+	ack(1, rcvWnd)
+	c.ReceiveAndCheckPacket(data, 1, 2)
+	clock.Advance(rto - time.Nanosecond)
+	if b := c.GetPacketNonBlocking(); b != nil {
+		b.Release()
+		t.Fatalf("retransmission sent before %s", rto)
+	}
+	clock.Advance(time.Nanosecond)
+	if !c.ReceiveNonBlockingAndCheckPacket(data, 1, 2) {
+		t.Fatalf("no retransmission %s after the window opened", rto)
+	}
+
+	// The next time the window closes, the first probe comes after one RTO
+	// again. The retransmission doubled the RTO.
+	ack(3, 0)
+	if err := c.EP.GetSockOpt(&info); err != nil {
+		t.Fatalf("GetSockOpt(TCPInfoOption): %s", err)
+	}
+	if want := 2 * rto; info.RTO != want {
+		t.Fatalf("RTO after the retransmission = %s, want %s", info.RTO, want)
+	}
+	write(data[3:])
+	probe(3, info.RTO)
+}
+
+// TestZeroWindowProbeLimits checks that the interval between zero window
+// probes does not grow above the maximum RTO, and that the user timeout still
+// ends probing.
+func TestZeroWindowProbeLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		maxRTO      time.Duration
+		userTimeout time.Duration
+		// intervals are the times between the write and the first probe,
+		// and between the probes that follow.
+		intervals []time.Duration
+		// timeout is the time after the last probe when the connection
+		// times out, or zero if it does not.
+		timeout time.Duration
+	}{
+		{
+			name:      "maximum RTO",
+			maxRTO:    time.Second,
+			intervals: []time.Duration{300 * time.Millisecond, 600 * time.Millisecond, time.Second, time.Second, time.Second},
+		},
+		{
+			name:        "user timeout",
+			userTimeout: time.Second,
+			intervals:   []time.Duration{300 * time.Millisecond, 600 * time.Millisecond},
+			timeout:     100 * time.Millisecond,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU, Clock: clock})
+			defer c.Cleanup()
+			minRTO := tcpip.TCPMinRTOOption(tcp.MinRTO)
+			if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &minRTO); err != nil {
+				t.Fatalf("SetTransportProtocolOption(%d, &%T(%d)): %s", tcp.ProtocolNumber, minRTO, minRTO, err)
+			}
+			if tc.maxRTO != 0 {
+				maxRTO := tcpip.TCPMaxRTOOption(tc.maxRTO)
+				if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &maxRTO); err != nil {
+					t.Fatalf("SetTransportProtocolOption(%d, &%T(%d)): %s", tcp.ProtocolNumber, maxRTO, maxRTO, err)
+				}
+			}
+			c.CreateConnected(context.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
+			if tc.userTimeout != 0 {
+				v := tcpip.TCPUserTimeoutOption(tc.userTimeout)
+				if err := c.EP.SetSockOpt(&v); err != nil {
+					t.Fatalf("SetSockOpt(&%T(%s)): %s", v, tc.userTimeout, err)
+				}
+			}
+			iss := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+			data := []byte{1, 2}
+			write := func(p []byte) {
+				t.Helper()
+				if _, err := c.EP.Write(bytes.NewReader(p), tcpip.WriteOptions{}); err != nil {
+					t.Fatalf("Write failed: %s", err)
+				}
+			}
+			closeWindow := func() {
+				c.SendPacket(nil, &context.Headers{
+					SrcPort: context.TestPort,
+					DstPort: c.Port,
+					Flags:   header.TCPFlagAck,
+					SeqNum:  iss,
+					AckNum:  c.IRS.Add(2),
+					RcvWnd:  0,
+				})
+				// Wait until the endpoint has processed the ACK.
+				c.Stack().Pause()
+				c.Stack().Resume()
+			}
+
+			// An RTT of 100 ms gives an RTO of 300 ms.
+			write(data[:1])
+			c.ReceiveAndCheckPacket(data, 0, 1)
+			clock.Advance(100 * time.Millisecond)
+			closeWindow()
+			write(data[1:])
+			for i, interval := range tc.intervals {
+				clock.Advance(interval - time.Nanosecond)
+				if b := c.GetPacketNonBlocking(); b != nil {
+					b.Release()
+					t.Fatalf("probe %d sent before %s", i+1, interval)
+				}
+				clock.Advance(time.Nanosecond)
+				b := c.GetPacketNonBlocking()
+				if b == nil {
+					t.Fatalf("no probe %d after %s", i+1, interval)
+				}
+				b.Release()
+				closeWindow()
+			}
+			if tc.timeout == 0 {
+				return
+			}
+			timedOut := c.Stack().Stats().TCP.EstablishedTimedout.Value()
+			clock.Advance(tc.timeout - time.Nanosecond)
+			if got := c.Stack().Stats().TCP.EstablishedTimedout.Value(); got != timedOut {
+				t.Fatalf("connection timed out before %s", tc.timeout)
+			}
+			clock.Advance(time.Nanosecond)
+			if got := c.Stack().Stats().TCP.EstablishedTimedout.Value(); got != timedOut+1 {
+				t.Fatalf("connection did not time out after %s", tc.timeout)
+			}
+		})
+	}
+}
+
+// TestZeroWindowProbesRestartWindow checks that the sender restarts from the
+// initial window if the window opens more than one RTO after the last zero
+// window probe.
+func TestZeroWindowProbesRestartWindow(t *testing.T) {
+	const segSize = 32
+	clock := faketime.NewManualClock()
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      header.IPv4MinimumSize + header.TCPMinimumSize + segSize,
+		Clock:    clock,
+	})
+	defer c.Cleanup()
+	minRTO := tcpip.TCPMinRTOOption(tcp.MinRTO)
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &minRTO); err != nil {
+		t.Fatalf("SetTransportProtocolOption(%d, &%T(%d)): %s", tcp.ProtocolNumber, minRTO, minRTO, err)
+	}
+
+	const rcvWnd = 30000
+	c.CreateConnected(context.TestInitialSequenceNumber, rcvWnd, -1 /* epRcvBuf */)
+	iss := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+	data := make([]byte, 100*segSize)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	written, sent := 0, 0
+	write := func(segs int) {
+		t.Helper()
+		n := segs * segSize
+		if _, err := c.EP.Write(bytes.NewReader(data[written:written+n]), tcpip.WriteOptions{}); err != nil {
+			t.Fatalf("Write failed: %s", err)
+		}
+		written += n
+	}
+	ack := func(wnd seqnum.Size) {
+		c.SendPacket(nil, &context.Headers{
+			SrcPort: context.TestPort,
+			DstPort: c.Port,
+			Flags:   header.TCPFlagAck,
+			SeqNum:  iss,
+			AckNum:  c.IRS.Add(1 + seqnum.Size(sent)),
+			RcvWnd:  wnd,
+		})
+		// Wait until the endpoint has processed the ACK.
+		c.Stack().Pause()
+		c.Stack().Resume()
+	}
+	info := func() tcpip.TCPInfoOption {
+		t.Helper()
+		var info tcpip.TCPInfoOption
+		if err := c.EP.GetSockOpt(&info); err != nil {
+			t.Fatalf("GetSockOpt(TCPInfoOption): %s", err)
+		}
+		return info
+	}
+
+	// Increase the congestion window with two rounds of slow start. The
+	// last ACK closes the window.
+	for _, wnd := range []seqnum.Size{rcvWnd, 0} {
+		segs := int(info().SndCwnd)
+		write(segs)
+		for range segs {
+			c.ReceiveAndCheckPacket(data, sent, segSize)
+			sent += segSize
+		}
+		clock.Advance(100 * time.Millisecond)
+		ack(wnd)
+	}
+	cwnd := int(info().SndCwnd)
+	if cwnd <= 2*tcp.InitialCwnd {
+		t.Fatalf("cwnd = %d, want more than %d", cwnd, 2*tcp.InitialCwnd)
+	}
+
+	// Write a full congestion window and probe the closed window twice.
+	write(cwnd)
+	rto := info().RTO
+	for _, interval := range []time.Duration{rto, 2 * rto} {
+		clock.Advance(interval)
+		b := c.GetPacketNonBlocking()
+		if b == nil {
+			t.Fatalf("no probe after %s", interval)
+		}
+		b.Release()
+		ack(0)
+	}
+
+	// Open the window 3.5 RTOs after the last probe, before the next probe.
+	// Only the initial window is sent.
+	clock.Advance(3*rto + rto/2)
+	ack(rcvWnd)
+	segs := 0
+	for segs < cwnd && c.ReceiveNonBlockingAndCheckPacket(data, sent, segSize) {
+		sent += segSize
+		segs++
+	}
+	if segs != tcp.InitialCwnd {
+		t.Errorf("sent %d segments after the window opened, want %d", segs, tcp.InitialCwnd)
+	}
+}
+
 func TestScaledWindowConnect(t *testing.T) {
 	// This test ensures that window scaling is used when the peer
 	// does advertise it and connection is established with Connect().
