@@ -171,9 +171,10 @@ func (d *LandlockDomain) DecRef(ctx context.Context) {
 
 // CheckMountChange returns EPERM if d does not allow its task to change the
 // mount tree, as by mount(2), umount2(2), pivot_root(2), move_mount(2) or a
-// remount through fsconfig(2), and nil otherwise. Any domain refuses mount
+// remount through fsconfig(2), and nil otherwise. Any domain refuses these
 // changes, whatever rights it handles, so that a task cannot escape its rules
-// by remounting; a nil d allows them.
+// by remounting; a nil d allows them. As on Linux, mount_setattr(2) is not
+// refused.
 func (d *LandlockDomain) CheckMountChange() error {
 	if d != nil {
 		return linuxerr.EPERM

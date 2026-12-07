@@ -42,8 +42,9 @@ const (
 	sysFsName       = "sysfs"
 )
 
-// mountLockFlags records which of a Mount's flags a remount may not clear. It
-// is analogous to the MNT_LOCK_* flags in Linux.
+// mountLockFlags records which of a Mount's flags a remount or
+// mount_setattr(2) may not clear. It is analogous to the MNT_LOCK_* flags in
+// Linux.
 //
 // +stateify savable
 type mountLockFlags struct {
@@ -58,6 +59,9 @@ type mountLockFlags struct {
 
 	// noSUID is analogous to MNT_LOCK_NOSUID.
 	noSUID bool
+
+	// atime is analogous to MNT_LOCK_ATIME: the atime mode may not change.
+	atime bool
 }
 
 // A Mount is a replacement of a Dentry (Mount.key.point) from one Filesystem
@@ -150,8 +154,8 @@ type Mount struct {
 	// landlockUnnameable is immutable.
 	landlockUnnameable bool
 
-	// lockedFlags contains the flags that RemountAt may not clear. lockedFlags
-	// is protected by VirtualFilesystem.mountMu.
+	// lockedFlags contains the flags that RemountAt and SetMountAttrAt may not
+	// clear. lockedFlags is protected by VirtualFilesystem.mountMu.
 	lockedFlags mountLockFlags
 
 	// The lower 63 bits of writers is the number of calls to
@@ -293,6 +297,15 @@ func (vfs *VirtualFilesystem) validInMountNS(ctx context.Context, mnt *Mount) bo
 	return false
 }
 
+// validInMountNSOrAnonRoot returns true if mnt is valid in the current mount
+// namespace or is the root of an anonymous mount namespace, such as one that
+// open_tree(2) or fsmount(2) creates.
+//
+// +checklocks:vfs.mountMu
+func (vfs *VirtualFilesystem) validInMountNSOrAnonRoot(ctx context.Context, mnt *Mount) bool {
+	return vfs.validInMountNS(ctx, mnt) || (!mnt.umounted && mnt.ns != nil && mnt.ns.anon && mnt == mnt.ns.root)
+}
+
 // NewFilesystem creates a new filesystem object not yet associated with any
 // mounts. It can be installed into the filesystem tree with ConnectMountAt.
 // Note that only the filesystem-specific mount options from opts are used by
@@ -426,7 +439,8 @@ func (vfs *VirtualFilesystem) attachTreeLocked(ctx context.Context, mnt *Mount, 
 // +checklocks:vfs.mountMu
 func (vfs *VirtualFilesystem) lockMountTree(mnt *Mount) {
 	for _, m := range mnt.submountsLocked() {
-		// TODO(b/315839347): Add equivalents for MNT_LOCK_ATIME.
+		// TODO(b/315839347): RemountAt does not check lockedFlags.atime.
+		m.lockedFlags.atime = true
 		m.lockedFlags.readOnly = m.lockedFlags.readOnly || m.ReadOnlyLocked()
 		m.lockedFlags.noExec = m.lockedFlags.noExec || m.flags.NoExec
 		m.lockedFlags.noDev = m.lockedFlags.noDev || m.flags.NoDev
@@ -459,7 +473,7 @@ func (vfs *VirtualFilesystem) CheckClonePrivateMount(ctx context.Context, creds 
 	vfs.lockMounts()
 	defer vfs.unlockMounts(ctx)
 	mnt := vd.mount
-	if !vfs.validInMountNS(ctx, mnt) && (mnt.umounted || mnt.ns == nil || !mnt.ns.anon || mnt != mnt.ns.root) {
+	if !vfs.validInMountNSOrAnonRoot(ctx, mnt) {
 		return linuxerr.EINVAL
 	}
 	if !creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, mnt.ns.Owner) {
@@ -930,6 +944,88 @@ func (vfs *VirtualFilesystem) RemountAt(ctx context.Context, creds *auth.Credent
 	}
 	if err := mnt.setMountOptions(opts); err != nil {
 		return err
+	}
+	mnt.ns.notify()
+	return nil
+}
+
+// SetMountAttrAt changes the options and the propagation type of the mount at
+// pop, and of all mounts below it if recursive is true. For each mount, the
+// options in clr are turned off, then the options in set are turned on. Only
+// the ReadOnly and Flags fields of set and clr are used. propFlag is 0 or one
+// of MS_SHARED, MS_PRIVATE and MS_SLAVE. If an error occurs, no mount changes.
+//
+// The mount must be in the caller's mount namespace, or be the root of an
+// anonymous mount namespace.
+func (vfs *VirtualFilesystem) SetMountAttrAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, set, clr *MountOptions, propFlag uint32, recursive bool) error {
+	vd, err := vfs.GetDentryAt(ctx, creds, pop, &GetDentryOptions{})
+	if err != nil {
+		return err
+	}
+	defer vd.DecRef(ctx)
+	mnt := vd.mount
+	// The target must be the root of a mount. A file descriptor of a
+	// directory that a mount covers refers to the directory, not to the mount.
+	if vd.dentry != mnt.root {
+		return linuxerr.EINVAL
+	}
+	vfs.lockMounts()
+	defer vfs.unlockMounts(ctx)
+	if !vfs.validInMountNSOrAnonRoot(ctx, mnt) {
+		return linuxerr.EINVAL
+	}
+	mnts := []*Mount{mnt}
+	if recursive {
+		mnts = mnt.submountsLocked()
+	}
+	// Check the mounts in order, the target first, before any change.
+	opts := make([]MountOptions, len(mnts))
+	for i, m := range mnts {
+		o := &opts[i]
+		o.ReadOnly = (m.ReadOnlyLocked() && !clr.ReadOnly) || set.ReadOnly
+		o.Flags = MountFlags{
+			NoExec:  (m.flags.NoExec && !clr.Flags.NoExec) || set.Flags.NoExec,
+			NoATime: (m.flags.NoATime && !clr.Flags.NoATime) || set.Flags.NoATime,
+			NoDev:   (m.flags.NoDev && !clr.Flags.NoDev) || set.Flags.NoDev,
+			NoSUID:  (m.flags.NoSUID && !clr.Flags.NoSUID) || set.Flags.NoSUID,
+		}
+		if !m.canChangeLockedFlags(o) || (m.lockedFlags.atime && o.Flags.NoATime != m.flags.NoATime) {
+			return linuxerr.EPERM
+		}
+		if o.ReadOnly && !m.ReadOnlyLocked() && m.writers.Load() != 0 {
+			return linuxerr.EBUSY
+		}
+	}
+	if propFlag == linux.MS_SHARED {
+		if err := vfs.allocMountGroupIDs(mnt, recursive); err != nil {
+			return err
+		}
+	}
+	// A writer can start after the check above. If a mount cannot become
+	// read-only because of that, undo the change for the other mounts.
+	var madeReadOnly []*Mount
+	for i, m := range mnts {
+		if !opts[i].ReadOnly || m.ReadOnlyLocked() {
+			continue
+		}
+		if err := m.setReadOnlyLocked(true); err != nil {
+			for _, rm := range madeReadOnly {
+				rm.setReadOnlyLocked(false)
+			}
+			if propFlag == linux.MS_SHARED {
+				vfs.cleanupGroupIDs(mnts)
+			}
+			return err
+		}
+		madeReadOnly = append(madeReadOnly, m)
+	}
+	for i, m := range mnts {
+		// This cannot fail, because the mounts that must be read-only are
+		// read-only now.
+		m.setMountOptions(&opts[i])
+		if propFlag != 0 {
+			vfs.setPropagation(m, propFlag)
+		}
 	}
 	mnt.ns.notify()
 	return nil
