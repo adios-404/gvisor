@@ -875,24 +875,14 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
 	}
 	s.rccEnterRecovery(true /* rto */)
 
-	// Expunge all SACK information as per https://tools.ietf.org/html/rfc6675#section-5.1
-	//
-	//  In order to avoid memory deadlocks, the TCP receiver is allowed to
-	//  discard data that has already been selectively acknowledged. As a
-	//  result, [RFC2018] suggests that a TCP sender SHOULD expunge the SACK
-	//  information gathered from a receiver upon a retransmission timeout
-	//  (RTO) "since the timeout might indicate that the data receiver has
-	//  reneged." Additionally, a TCP sender MUST "ignore prior SACK
-	//  information in determining which data to retransmit."
-	//
-	// NOTE: We take the stricter interpretation and just expunge all
-	// information as we lack more rigorous checks to validate if the SACK
-	// information is usable after an RTO.
+	// Reset the SACK scoreboard, as RFC 6675 section 5.1 asks: the
+	// receiver may discard data that it selectively acknowledged (RFC 2018
+	// section 8), and a timeout can be a sign that it did. The segments
+	// keep their marks and SackedOut keeps its count. RACK then takes a
+	// later report of the same data as no new delivery. If the receiver
+	// shows that it discarded a marked segment, clearSACKOnReneging clears
+	// the marks.
 	s.ep.scoreboard.Reset()
-	for seg := s.writeList.Front(); seg != nil && seg.xmitCount != 0; seg = seg.Next() {
-		seg.acked = false
-	}
-	s.SackedOut = 0
 	s.updateWriteNext(s.writeList.Front())
 
 	// RFC 1122 4.2.2.17: Start sending zero window probes when we still see a
@@ -1680,6 +1670,33 @@ func (s *sender) walkSACK(rcvdSeg *segment) bool {
 	return hasDSACK
 }
 
+// clearSACKOnReneging clears every SACK mark, the SACK scoreboard and
+// SackedOut if ack, a cumulative acknowledgement, ends inside or at the start
+// of a segment that has a SACK mark. A receiver that holds all of a segment
+// cannot send such an ACK. The receiver discarded the segment (RFC 2018
+// section 8), so its SACK information cannot be trusted. RACK can then repair
+// the discarded data. RACK.fack goes back to ack, so that the receiver's next
+// report of data that it still holds is not reordering.
+//
+// +checklocks:s.ep.mu
+func (s *sender) clearSACKOnReneging(ack seqnum.Value) {
+	var seg *segment
+	for seg = s.writeList.Front(); seg != nil && seg.xmitCount != 0; seg = seg.Next() {
+		if ack.LessThan(seg.sequenceNumber.Add(seqnum.Size(seg.payloadSize()))) {
+			break
+		}
+	}
+	if seg == nil || seg.xmitCount == 0 || !seg.acked || ack.LessThan(seg.sequenceNumber) {
+		return
+	}
+	for seg := s.writeList.Front(); seg != nil && seg.xmitCount != 0; seg = seg.Next() {
+		seg.acked = false
+	}
+	s.ep.scoreboard.Reset()
+	s.SackedOut = 0
+	s.rc.FACK = ack
+}
+
 // sackBlockInWindow reports whether sb covers only data that was sent and is
 // above both ack, the cumulative acknowledgement that carries sb, and SND.UNA.
 //
@@ -1894,6 +1911,9 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 	// Insert SACKBlock information into our scoreboard.
 	hasDSACK := false
 	if s.ep.SACKPermitted {
+		if s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
+			s.clearSACKOnReneging(rcvdSeg.ackNumber)
+		}
 		for _, sb := range rcvdSeg.parsedOptions.SACKBlocks {
 			// Only insert the SACK block if the following holds
 			// true:
@@ -2057,8 +2077,12 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			// already been accounted for in SetPipe().
 			if !s.ep.SACKPermitted || !s.ep.scoreboard.IsSACKED(seg.sackBlock()) {
 				s.Outstanding -= s.pCount(seg, s.MaxPayloadSize)
-			} else {
-				s.SackedOut -= s.pCount(seg, s.MaxPayloadSize)
+			}
+			// walkSACK counted the segment in SackedOut when it marked
+			// it. Entering recovery resets SackedOut, so the count can
+			// be lower than the marks.
+			if seg.acked {
+				s.SackedOut = max(s.SackedOut-s.pCount(seg, s.MaxPayloadSize), 0)
 			}
 			seg.DecRef()
 			ackLeft -= datalen

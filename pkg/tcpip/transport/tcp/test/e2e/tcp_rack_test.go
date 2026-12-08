@@ -1597,10 +1597,83 @@ func TestRACKRepairsRenegedSegmentAfterTimeout(t *testing.T) {
 	}
 }
 
-// TestRACKForgetsSACKedCountOnTimeout checks that a retransmission timeout
-// resets the count of selectively acknowledged packets with the SACK
-// information it expunges.
-func TestRACKForgetsSACKedCountOnTimeout(t *testing.T) {
+// TestRACKSACKAfterTimeoutIsNotReordering checks the receiver's reports after
+// a retransmission timeout. The receiver again reports segments that it
+// selectively acknowledged before the timeout. RACK must not take that as
+// reordering, because a sender that sees reordering waits longer before it
+// repairs each later loss.
+func TestRACKSACKAfterTimeoutIsNotReordering(t *testing.T) {
+	st := newSACKTest(t, 10, false /* gso */)
+	if flight := st.sent(); len(flight) != 10 {
+		t.Fatalf("flight %v, want 10 segments", flight)
+	}
+
+	// Segment 0 is lost and the others arrive. The repair of segment 0 is
+	// lost too, until the retransmission timer expires.
+	st.ack(0, [2]int{1 * maxPayload, 10 * maxPayload})
+	for st.c.Stack().Stats().TCP.Timeouts.Value() == 0 {
+		st.clock.Advance(10 * time.Millisecond)
+		st.sent()
+	}
+
+	// The receiver still holds segments 1 to 9 and reports them again,
+	// twice.
+	for i := 0; i < 2; i++ {
+		st.ack(0, [2]int{1 * maxPayload, 10 * maxPayload})
+	}
+	var info tcpip.TCPInfoOption
+	if err := st.c.EP.GetSockOpt(&info); err != nil {
+		t.Fatalf("GetSockOpt(&%T) = %s", info, err)
+	}
+	if info.ReorderSeen {
+		t.Errorf("ReorderSeen = true, want false")
+	}
+
+	// All the data arrives.
+	st.ack(10)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.sackedOut != 0 {
+		t.Errorf("SackedOut = %d after the ACK of all data, want 0", st.sackedOut)
+	}
+}
+
+// TestRACKRepairsRenegedSegment checks that RACK repairs a segment without a
+// retransmission timeout when the receiver discards it after it selectively
+// acknowledged it. The cumulative ACK then stops at the start of the segment.
+func TestRACKRepairsRenegedSegment(t *testing.T) {
+	st := newSACKTest(t, 4, false /* gso */)
+	if flight := st.sent(); len(flight) != 4 {
+		t.Fatalf("flight %v, want 4 segments", flight)
+	}
+
+	// Segment 0 is late. Segments 1 to 3 arrive, so RACK repairs segment 0.
+	resent := st.ack(0, [2]int{1 * maxPayload, 2 * maxPayload})
+	resent = append(resent, st.ack(0, [2]int{1 * maxPayload, 3 * maxPayload})...)
+	resent = append(resent, st.ack(0, [2]int{1 * maxPayload, 4 * maxPayload})...)
+	if !slices.Contains(resent, 0) {
+		t.Fatalf("sent %v, want a retransmission of segment 0", resent)
+	}
+
+	// Segment 0 arrives. The receiver has discarded segment 1 but holds
+	// segments 2 and 3.
+	resent = st.ack(1, [2]int{2 * maxPayload, 4 * maxPayload})
+	for i := 0; i < 100 && !slices.Contains(resent, 1); i++ {
+		st.clock.Advance(time.Millisecond)
+		resent = append(resent, st.sent()...)
+	}
+	if !slices.Contains(resent, 1) {
+		t.Errorf("sent %v, want a retransmission of segment 1", resent)
+	}
+	if got := st.c.Stack().Stats().TCP.Timeouts.Value(); got != 0 {
+		t.Errorf("%d retransmission timeouts, want 0", got)
+	}
+}
+
+// TestRACKSACKedCountAfterTimeout checks that the count of selectively
+// acknowledged packets is zero when all data is acknowledged after a
+// retransmission timeout.
+func TestRACKSACKedCountAfterTimeout(t *testing.T) {
 	st := newSACKTest(t, 10, false /* gso */)
 	if flight := st.sent(); len(flight) != 10 {
 		t.Fatalf("flight %v, want 10 segments", flight)

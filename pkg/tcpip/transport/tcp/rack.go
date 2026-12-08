@@ -403,7 +403,9 @@ func (rc *rackControl) exitRecovery() {
 //
 // The scoreboard alone cannot tell: it holds a limited number of blocks, and
 // does not record a block that arrives when it is full. The segment itself
-// records that a block covered it.
+// records that a block covered it. A retransmission timeout keeps that
+// record. clearSACKOnReneging clears it when the receiver shows that it
+// discarded a segment.
 //
 // +checklocks:rc.snd.ep.mu
 func (rc *rackControl) sacked(seg *segment) bool {
