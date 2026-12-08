@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <linux/capability.h>
 #include <sched.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mount.h>
@@ -26,6 +27,7 @@
 #include <sys/vfs.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <functional>
 #include <string>
 #include <vector>
@@ -111,6 +113,9 @@
 #endif
 #ifndef ST_NOATIME
 #define ST_NOATIME 0x400
+#endif
+#ifndef ST_RELATIME
+#define ST_RELATIME 0x1000
 #endif
 
 #ifndef SYS_mount_setattr
@@ -1289,6 +1294,17 @@ PosixErrorOr<int> MountFlags(const std::string& path) {
   return static_cast<int>(st.f_flags & kMountAttrStatfsFlags);
 }
 
+// HasRelatime returns whether statfs(2) reports ST_RELATIME for the mount at
+// path. ST_RELATIME is not in kMountAttrStatfsFlags, because new mounts have it
+// only on Linux.
+PosixErrorOr<bool> HasRelatime(const std::string& path) {
+  struct statfs st;
+  if (statfs(path.c_str(), &st) < 0) {
+    return PosixError(errno, "statfs");
+  }
+  return (st.f_flags & ST_RELATIME) != 0;
+}
+
 // Propagation returns the mountinfo optional fields of the mount at path.
 PosixErrorOr<MountOptional> Propagation(const std::string& path) {
   ASSIGN_OR_RETURN_ERRNO(auto optionals, MountOptionals());
@@ -1416,7 +1432,7 @@ TEST(MountSetattrTest, MountSetattrRequiresCapSysAdmin) {
   const std::string path = dir.path();
 
   // Drop privileges in another thread to verify the CAP_SYS_ADMIN check.
-  ScopedThread([&]() {
+  ScopedThread unprivileged([&]() {
     EXPECT_NO_ERRNO(SetCapability(CAP_SYS_ADMIN, false));
     EXPECT_THAT(MountSetattr(AT_FDCWD, path, 0, MOUNT_ATTR_RDONLY, 0),
                 SyscallFailsWithErrno(EPERM));
@@ -1438,6 +1454,7 @@ TEST(MountSetattrTest, MountSetattrRequiresCapSysAdmin) {
                         kPageSize + 1),
                 SyscallFailsWithErrno(E2BIG));
   });
+  unprivileged.Join();
 
   // CAP_SYS_ADMIN is needed in the user namespace that owns the mount
   // namespace.
@@ -1588,14 +1605,28 @@ TEST(MountSetattrTest, MountSetattrAtime) {
                            MOUNT_ATTR__ATIME | MOUNT_ATTR_NOEXEC),
               SyscallSucceeds());
   EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(HasRelatime(dir.path()), IsPosixErrorOkAndHolds(false));
 
   ASSERT_THAT(MountSetattr(AT_FDCWD, dir.path(), 0, MOUNT_ATTR_NOATIME,
                            MOUNT_ATTR__ATIME),
               SyscallSucceeds());
+  if (IsRunningOnGvisor()) {
+    // gVisor does not support relatime, so the mount does not change.
+    EXPECT_THAT(MountSetattr(AT_FDCWD, dir.path(), 0, MOUNT_ATTR_RELATIME,
+                             MOUNT_ATTR__ATIME),
+                SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(MountSetattr(AT_FDCWD, dir.path(), 0,
+                             MOUNT_ATTR_RDONLY | MOUNT_ATTR_RELATIME,
+                             MOUNT_ATTR__ATIME),
+                SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(ST_NOATIME));
+    return;
+  }
   ASSERT_THAT(MountSetattr(AT_FDCWD, dir.path(), 0, MOUNT_ATTR_RELATIME,
                            MOUNT_ATTR__ATIME),
               SyscallSucceeds());
   EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(HasRelatime(dir.path()), IsPosixErrorOkAndHolds(true));
 }
 
 TEST(MountSetattrTest, MountSetattrReadOnlyWithWriterFails) {
@@ -1621,6 +1652,7 @@ TEST(MountSetattrTest, MountSetattrReadOnlyWithWriterFails) {
   EXPECT_THAT(MountSetattr(AT_FDCWD, dir.path(), 0, MOUNT_ATTR_RDONLY, 0),
               SyscallSucceeds());
   EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(ST_RDONLY));
+  EXPECT_THAT(open(file.c_str(), O_WRONLY), SyscallFailsWithErrno(EROFS));
 }
 
 TEST(MountSetattrTest, MountSetattrRecursive) {
@@ -1686,6 +1718,53 @@ TEST(MountSetattrTest, MountSetattrRecursiveWithWriterFailsForAllMounts) {
   EXPECT_THAT(IsShared(ro_sub), IsPosixErrorOkAndHolds(false));
   EXPECT_THAT(IsShared(sub), IsPosixErrorOkAndHolds(false));
   EXPECT_NO_ERRNO(CreateWithContents(JoinPath(dir.path(), "file"), ""));
+}
+
+TEST(MountSetattrTest, MountSetattrFailedRecursiveReadOnlyDoesNotFailWriters) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const dir_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+  const std::string sub = JoinPath(dir.path(), "sub");
+  ASSERT_THAT(mkdir(sub.c_str(), 0755), SyscallSucceeds());
+  auto const sub_mount =
+      ASSERT_NO_ERRNO_AND_VALUE(Mount("", sub, kTmpfs, 0, "", MNT_DETACH));
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(JoinPath(sub, "file"), O_CREAT | O_WRONLY, 0644));
+
+  // Each recursive change fails with EBUSY: sub has a file open for writing,
+  // and the target may have a write in progress. Writes to the target must
+  // not fail with EROFS meanwhile.
+  const std::string newdir = JoinPath(dir.path(), "newdir");
+  std::atomic<bool> done(false);
+  std::atomic<int> write_errno(0);
+  ScopedThread writer([&] {
+    while (!done.load() && write_errno.load() == 0) {
+      if (mkdir(newdir.c_str(), 0755) < 0 || rmdir(newdir.c_str()) < 0) {
+        write_errno.store(errno);
+      }
+    }
+  });
+  for (int i = 0; i < 50000 && write_errno.load() == 0 && !HasFailure(); i++) {
+    EXPECT_THAT(
+        MountSetattr(AT_FDCWD, dir.path(), AT_RECURSIVE, MOUNT_ATTR_RDONLY, 0),
+        SyscallFailsWithErrno(EBUSY));
+  }
+  done.store(true);
+  writer.Join();
+  EXPECT_EQ(write_errno.load(), 0) << strerror(write_errno.load());
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(MountFlags(sub), IsPosixErrorOkAndHolds(0));
+
+  // When both mounts are read-only, writes to them fail at once.
+  fd.reset();
+  ASSERT_THAT(
+      MountSetattr(AT_FDCWD, dir.path(), AT_RECURSIVE, MOUNT_ATTR_RDONLY, 0),
+      SyscallSucceeds());
+  EXPECT_THAT(mkdir(newdir.c_str(), 0755), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(open(JoinPath(sub, "file").c_str(), O_WRONLY),
+              SyscallFailsWithErrno(EROFS));
 }
 
 TEST(MountSetattrTest, MountSetattrEmptyPathAndSymlinks) {
@@ -1964,6 +2043,7 @@ TEST(MountSetattrTest, MountSetattrLockedFlags) {
       SyscallSucceeds());
   const std::string path = dir.path();
   const std::string file = JoinPath(path, "file");
+  const bool gvisor = IsRunningOnGvisor();
 
   const std::function<void()> child = [&] {
     // The mounts were copied into a mount namespace that a less privileged
@@ -1976,8 +2056,22 @@ TEST(MountSetattrTest, MountSetattrLockedFlags) {
     TEST_CHECK_ERRNO(
         MountSetattr(AT_FDCWD, path, 0, MOUNT_ATTR_NOATIME, MOUNT_ATTR__ATIME),
         EPERM);
-    TEST_CHECK_SUCCESS(MountSetattr(AT_FDCWD, path, 0, MOUNT_ATTR_RELATIME,
-                                    MOUNT_ATTR__ATIME));
+    // The atime mode that the mount has can be requested: relatime on Linux.
+    // gVisor updates atime as with strictatime and does not support relatime,
+    // so it fails that request without checking the lock.
+    if (gvisor) {
+      TEST_CHECK_ERRNO(MountSetattr(AT_FDCWD, path, 0, MOUNT_ATTR_RELATIME,
+                                    MOUNT_ATTR__ATIME),
+                       EINVAL);
+      TEST_CHECK_SUCCESS(MountSetattr(AT_FDCWD, path, 0, MOUNT_ATTR_STRICTATIME,
+                                      MOUNT_ATTR__ATIME));
+    } else {
+      TEST_CHECK_SUCCESS(MountSetattr(AT_FDCWD, path, 0, MOUNT_ATTR_RELATIME,
+                                      MOUNT_ATTR__ATIME));
+      TEST_CHECK_ERRNO(MountSetattr(AT_FDCWD, path, 0, MOUNT_ATTR_STRICTATIME,
+                                    MOUNT_ATTR__ATIME),
+                       EPERM);
+    }
     // The mounts are checked in order, the target first.
     const int writer = open(file.c_str(), O_CREAT | O_WRONLY, 0644);
     TEST_CHECK_SUCCESS(writer);
@@ -1997,6 +2091,7 @@ TEST(MountSetattrTest, MountSetattrLockedFlags) {
     // Flags that the mounts did not have can be set and cleared again.
     TEST_CHECK_SUCCESS(
         MountSetattr(AT_FDCWD, path, AT_RECURSIVE, MOUNT_ATTR_RDONLY, 0));
+    TEST_CHECK_ERRNO(open(file.c_str(), O_WRONLY), EROFS);
     TEST_CHECK_SUCCESS(MountSetattr(AT_FDCWD, path, 0, 0, MOUNT_ATTR_RDONLY));
     TEST_CHECK_SUCCESS(statfs(path.c_str(), &st));
     TEST_CHECK((st.f_flags & kMountAttrStatfsFlags) == (ST_NOSUID | ST_NODEV));

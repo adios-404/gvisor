@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
 // DefaultMountMax is the default maximum number of mounts allowed.
@@ -163,6 +164,13 @@ type Mount struct {
 	// Mount.EndWrite(). The MSB of writers is set if MS_RDONLY is in effect.
 	// writers is accessed using atomic memory operations.
 	writers atomicbitops.Int64
+
+	// readOnlySeq is in a writer critical section while SetMountAttrAt has
+	// made the mount read-only but may still undo it. A writer that finds the
+	// mount read-only waits until the critical section ends, so that a change
+	// that is undone does not make it fail. Writer critical sections are
+	// serialized by VirtualFilesystem.mountMu.
+	readOnlySeq sync.SeqCount `state:"nosave"`
 }
 
 func newMount(vfs *VirtualFilesystem, fs *Filesystem, root *Dentry, mntns *MountNamespace, opts *MountOptions) *Mount {
@@ -978,8 +986,30 @@ func (vfs *VirtualFilesystem) SetMountAttrAt(ctx context.Context, creds *auth.Cr
 	if recursive {
 		mnts = mnt.submountsLocked()
 	}
-	// Check the mounts in order, the target first, before any change.
+	if propFlag == linux.MS_SHARED {
+		if err := vfs.allocMountGroupIDs(mnt, recursive); err != nil {
+			return err
+		}
+	}
+	// Check the mounts in order, the target first. A mount that must become
+	// read-only does so when it is checked, and the change is undone if a
+	// later check fails. Until then, writers that find such a mount read-only
+	// wait (see CheckBeginWrite).
 	opts := make([]MountOptions, len(mnts))
+	madeReadOnly := make([]*Mount, 0, len(mnts))
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		for _, m := range madeReadOnly {
+			m.setReadOnlyLocked(false)
+			m.readOnlySeq.EndWrite()
+		}
+		if propFlag == linux.MS_SHARED {
+			vfs.cleanupGroupIDs(mnts)
+		}
+	}()
 	for i, m := range mnts {
 		o := &opts[i]
 		o.ReadOnly = (m.ReadOnlyLocked() && !clr.ReadOnly) || set.ReadOnly
@@ -992,32 +1022,18 @@ func (vfs *VirtualFilesystem) SetMountAttrAt(ctx context.Context, creds *auth.Cr
 		if !m.canChangeLockedFlags(o) || (m.lockedFlags.atime && o.Flags.NoATime != m.flags.NoATime) {
 			return linuxerr.EPERM
 		}
-		if o.ReadOnly && !m.ReadOnlyLocked() && m.writers.Load() != 0 {
-			return linuxerr.EBUSY
+		if o.ReadOnly && !m.ReadOnlyLocked() {
+			m.readOnlySeq.BeginWrite()
+			if err := m.setReadOnlyLocked(true); err != nil {
+				m.readOnlySeq.EndWrite()
+				return err
+			}
+			madeReadOnly = append(madeReadOnly, m)
 		}
 	}
-	if propFlag == linux.MS_SHARED {
-		if err := vfs.allocMountGroupIDs(mnt, recursive); err != nil {
-			return err
-		}
-	}
-	// A writer can start after the check above. If a mount cannot become
-	// read-only because of that, undo the change for the other mounts.
-	var madeReadOnly []*Mount
-	for i, m := range mnts {
-		if !opts[i].ReadOnly || m.ReadOnlyLocked() {
-			continue
-		}
-		if err := m.setReadOnlyLocked(true); err != nil {
-			for _, rm := range madeReadOnly {
-				rm.setReadOnlyLocked(false)
-			}
-			if propFlag == linux.MS_SHARED {
-				vfs.cleanupGroupIDs(mnts)
-			}
-			return err
-		}
-		madeReadOnly = append(madeReadOnly, m)
+	committed = true
+	for _, m := range madeReadOnly {
+		m.readOnlySeq.EndWrite()
 	}
 	for i, m := range mnts {
 		// This cannot fail, because the mounts that must be read-only are
@@ -1906,16 +1922,32 @@ func (vfs *VirtualFilesystem) SetMountReadOnly(mnt *Mount, ro bool) error {
 
 // CheckBeginWrite increments the counter of in-progress write operations on
 // mnt. If mnt is mounted MS_RDONLY, CheckBeginWrite does nothing and returns
-// EROFS.
+// EROFS. If SetMountAttrAt may still undo a change of mnt to read-only,
+// CheckBeginWrite first waits until the change is kept or undone.
 //
 // If CheckBeginWrite succeeds, EndWrite must be called when the write
 // operation is finished.
 func (mnt *Mount) CheckBeginWrite() error {
 	if mnt.writers.Add(1) < 0 {
-		mnt.writers.Add(-1)
-		return linuxerr.EROFS
+		return mnt.checkBeginWriteReadOnly()
 	}
 	return nil
+}
+
+// checkBeginWriteReadOnly handles an increment of mnt.writers that found mnt
+// read-only. It returns EROFS with the increment undone, unless a change of
+// mnt to read-only is undone; then it returns nil with mnt.writers
+// incremented.
+func (mnt *Mount) checkBeginWriteReadOnly() error {
+	// While the increment is held, mnt cannot become read-only (see
+	// setReadOnlyLocked), so only a change that is already in progress can be
+	// undone. Wait until it is kept or undone.
+	mnt.readOnlySeq.BeginRead()
+	if mnt.writers.Load() >= 0 {
+		return nil
+	}
+	mnt.writers.Add(-1)
+	return linuxerr.EROFS
 }
 
 // EndWrite indicates that a write operation signaled by a previous successful

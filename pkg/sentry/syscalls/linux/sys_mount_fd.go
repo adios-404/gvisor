@@ -329,7 +329,12 @@ func MountSetattr(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (ui
 			return 0, nil, linuxerr.EINVAL
 		}
 		switch attr.AttrSet & linux.MOUNT_ATTR__ATIME {
-		case linux.MOUNT_ATTR_RELATIME, linux.MOUNT_ATTR_NOATIME, linux.MOUNT_ATTR_STRICTATIME:
+		case linux.MOUNT_ATTR_NOATIME, linux.MOUNT_ATTR_STRICTATIME:
+		case linux.MOUNT_ATTR_RELATIME:
+			// relatime is not supported: atime is updated as with
+			// strictatime, and statfs(2) does not report ST_RELATIME.
+			t.Kernel().EmitUnimplementedEvent(t, sysno)
+			return 0, nil, linuxerr.EINVAL
 		default:
 			return 0, nil, linuxerr.EINVAL
 		}
