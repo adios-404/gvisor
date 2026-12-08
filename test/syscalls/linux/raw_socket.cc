@@ -26,6 +26,7 @@
 #include <poll.h>
 #include <sched.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -223,6 +224,29 @@ TEST_P(RawSocketTest, ShutdownReadNoop) {
 
   std::vector<char> c(sizeof(kBuf) + HdrLen());
   ASSERT_THAT(read(s_, c.data(), c.size()), SyscallSucceedsWithValue(c.size()));
+}
+
+// A blocking read after shutdown(SHUT_RD) returns 0 once no data is queued.
+TEST_P(RawSocketTest, BlockingReadAfterReadShutdown) {
+  // Netstack's raw socket ignores shutdown(SHUT_RD), so its read still waits.
+  SKIP_IF(IsRunningOnGvisor() && !IsRunningWithHostinet());
+
+  ASSERT_THAT(
+      connect(s_, reinterpret_cast<struct sockaddr*>(&addr_), AddrLen()),
+      SyscallSucceeds());
+  // With a timeout, a read that waits fails with EAGAIN instead of blocking
+  // the test.
+  const timeval kTimeout = {.tv_sec = 5, .tv_usec = 0};
+  ASSERT_THAT(
+      setsockopt(s_, SOL_SOCKET, SO_RCVTIMEO, &kTimeout, sizeof(kTimeout)),
+      SyscallSucceeds());
+  ASSERT_THAT(shutdown(s_, SHUT_RD), SyscallSucceeds());
+
+  char buf[64];
+  EXPECT_THAT(RetryEINTR(recv)(s_, buf, sizeof(buf), 0),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(RetryEINTR(read)(s_, buf, sizeof(buf)),
+              SyscallSucceedsWithValue(0));
 }
 
 // Test that listen() fails.
