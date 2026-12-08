@@ -99,6 +99,12 @@ type Config struct {
 	// RACK enables RACK loss detection. SACK is always enabled.
 	RACK bool
 
+	// GSO enables gVisor's software segmentation offload on both links: a
+	// sender keeps up to 32 KiB of data in one segment of its write list
+	// and cuts it into packets of at most one MSS when it sends it, as
+	// netstack does on a link with host GSO (Tailscale's on Linux).
+	GSO bool
+
 	// BufferSize is the size in bytes of the send buffer and of the receive
 	// buffer of every TCP socket of both stacks, and the most that either
 	// may grow to. Zero means the stacks' defaults.
@@ -196,6 +202,9 @@ func New(cfg Config) (*Network, error) {
 			TransportProtocols: []stack.TransportProtocolFactory{proto},
 		})
 		link := channel.New(linkQueueLen, mtu, "")
+		if cfg.GSO {
+			link.SupportedGSOKind = stack.GVisorGSOSupported
+		}
 		n.links[i] = link
 		if i == 0 {
 			n.Client = s
