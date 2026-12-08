@@ -513,12 +513,17 @@ func openerNetworkNamespace(ctx context.Context) *inet.Namespace {
 }
 
 // CheckPermissions implements kernfs.Inode.CheckPermissions.
-//
-// A caller with CAP_NET_ADMIN in the user namespace that owns the network
-// namespace of the task in ctx gets the access of the owner of the file.
-// Other callers are checked against the owner and mode of the file.
 func (f *netnsSysctlFile) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
-	if creds.HasCapabilityIn(linux.CAP_NET_ADMIN, openerNetworkNamespace(ctx).UserNamespace()) {
+	return f.checkPermissions(ctx, creds, openerNetworkNamespace(ctx), ats)
+}
+
+// checkPermissions checks whether creds may access the sysctl of f in netns.
+//
+// A caller with CAP_NET_ADMIN in the user namespace that owns netns gets the
+// access of the owner of the file. Other callers are checked against the owner
+// and mode of the file.
+func (f *netnsSysctlFile) checkPermissions(ctx context.Context, creds *auth.Credentials, netns *inet.Namespace, ats vfs.AccessTypes) error {
+	if creds.HasCapabilityIn(linux.CAP_NET_ADMIN, netns.UserNamespace()) {
 		owner := vfs.AccessTypes(f.Mode().Permissions()>>6) & (vfs.MayRead | vfs.MayWrite | vfs.MayExec)
 		if ats&owner != ats {
 			return linuxerr.EACCES
@@ -629,6 +634,11 @@ func (d *netnsSysctlData) Write(ctx context.Context, fd *vfs.FileDescription, sr
 	v, err := d.value()
 	if err != nil {
 		return 0, err
+	}
+	// As in Linux, the current credentials of the writer must allow the
+	// write, even though the file was opened for writing.
+	if err := d.file.checkPermissions(ctx, auth.CredentialsFromContext(ctx), d.netns, vfs.MayWrite); err != nil {
+		return 0, linuxerr.EPERM
 	}
 	return v.Write(ctx, fd, src, offset)
 }

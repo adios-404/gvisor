@@ -1033,6 +1033,7 @@ TEST(ProcSysNetNamespace, NotWritableWithoutCapNetAdmin) {
 
 // A user that is not root can write the sysctls of a network namespace if it
 // has CAP_NET_ADMIN in the user namespace that owns the network namespace.
+// Each write checks the current capabilities of the writer.
 TEST(ProcSysNetNamespace, WritableWithCapNetAdmin) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)) ||
           !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETGID)) ||
@@ -1059,9 +1060,13 @@ TEST(ProcSysNetNamespace, WritableWithCapNetAdmin) {
     char buf[8];
     const bool enabled = SameSysctlValue(ReadSysctl(fd, buf, sizeof(buf)), "1");
     WriteSysctl(fd, enabled ? "0" : "1");
-    TEST_PCHECK(close(fd) == 0);
 
     TEST_CHECK(SetCapability(CAP_NET_ADMIN, false).ok());
+    TEST_CHECK(pwrite(fd, enabled ? "1" : "0", 1, 0) < 0);
+    TEST_PCHECK(errno == EPERM);
+    TEST_CHECK(
+        SameSysctlValue(ReadSysctl(fd, buf, sizeof(buf)), enabled ? "0" : "1"));
+    TEST_PCHECK(close(fd) == 0);
     TEST_CHECK(open(kIpForward, O_WRONLY) < 0);
     TEST_PCHECK(errno == EACCES);
   }));
