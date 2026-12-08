@@ -40,6 +40,11 @@ type simPath struct {
 	// after packets sent after them.
 	latePPM uint32
 	lateBy  time.Duration
+	// lateUpTo makes lateBy the most a late packet is late by: each late
+	// packet is late by a time picked at random up to lateBy.
+	lateUpTo bool
+	// noRACK turns RACK loss detection off, as Tailscale does.
+	noRACK bool
 	// defaultBuffers leaves the sockets' buffers at the stack's defaults
 	// rather than simBufferSize.
 	defaultBuffers bool
@@ -72,12 +77,12 @@ const (
 )
 
 // network returns a simulated network over p whose stacks default to cc,
-// with RACK. The same seed always gives the same run.
+// with RACK unless p.noRACK. The same seed always gives the same run.
 func (p simPath) network(cc tcpip.CongestionControlOption, seed uint64) (*simnet.Network, error) {
 	bdp := float64(p.rate) * p.rtt.Seconds()
 	data := pathmodel.Config{Rate: p.rate, Delay: p.rtt / 2, QueueBytes: max(int(p.queue*bdp), 2*mtu), LossPPM: p.lossPPM, Seed: seed}
 	acks := pathmodel.Config{Delay: p.rtt / 2, LossPPM: p.ackLossPPM, Seed: seed + ackSeed}
-	n, err := simnet.New(simnet.Config{Data: data, Acks: acks, CC: cc, RACK: true, Seed: seed, BufferSize: p.bufferSize()})
+	n, err := simnet.New(simnet.Config{Data: data, Acks: acks, CC: cc, RACK: !p.noRACK, Seed: seed, BufferSize: p.bufferSize()})
 	if err != nil {
 		return nil, err
 	}
@@ -85,6 +90,9 @@ func (p simPath) network(cc tcpip.CongestionControlOption, seed uint64) (*simnet
 		rng := rand.New(rand.NewPCG(seed, lateSeed))
 		n.SetFilter(n.Data, func(*stack.PacketBuffer) simnet.Verdict {
 			if rng.Uint32N(1_000_000) < p.latePPM {
+				if p.lateUpTo {
+					return simnet.Verdict{Delay: 1 + time.Duration(rng.Int64N(int64(p.lateBy)))}
+				}
 				return simnet.Verdict{Delay: p.lateBy}
 			}
 			return simnet.Verdict{}
@@ -178,14 +186,31 @@ var steadyPaths = []simPath{
 	simPaths[4],
 }
 
+// starlinkRate is the rate of starlinkPaths, 50 Mbit/s.
+const starlinkRate = 6_250_000
+
+// starlinkPaths model a Starlink path measured from a Tailscale node
+// (gvisor/gvisor#17679): 50 Mbit/s, a round trip of 150ms, 0.06% random loss
+// and a small bottleneck buffer, a quarter of a BDP (kernel BBRv1 lost about
+// 3% of its packets there); and the same path losing nothing but delivering
+// 1% of the packets late by up to 11 packets, as it did with XPS on the
+// sender's NIC (tailscale/tailscale#21651). Each runs with and without
+// RACK: Tailscale turns RACK off.
+var starlinkPaths = []simPath{
+	{name: "starlink/loss=0.06%", rate: starlinkRate, rtt: 150 * time.Millisecond, queue: 0.25, lossPPM: 600},
+	{name: "starlink/loss=0.06%/rack=off", rate: starlinkRate, rtt: 150 * time.Millisecond, queue: 0.25, lossPPM: 600, noRACK: true},
+	{name: "starlink/late=1%", rate: starlinkRate, rtt: 150 * time.Millisecond, queue: 0.25, latePPM: 10_000, lateBy: 11 * mtu * time.Second / starlinkRate, lateUpTo: true},
+	{name: "starlink/late=1%/rack=off", rate: starlinkRate, rtt: 150 * time.Millisecond, queue: 0.25, latePPM: 10_000, lateBy: 11 * mtu * time.Second / starlinkRate, lateUpTo: true, noRACK: true},
+}
+
 // BenchmarkSimulatedSteadyState runs a bulk flow over modelled paths for 20
 // seconds of simulated time, with CUBIC and BBR, and reports what the flow
 // did from the fifth second on: sim-Mbit/s is its throughput, to compare
-// with the path's rate (100 Mbit/s, 20 Mbit/s for the deep buffer);
-// retransmits/op its retransmissions, and retransmit-% their share of the
-// data packets it sent; queue-wait-ms/pkt how long a packet waited for the
-// bottleneck on average, which is what the flow adds to the path's round
-// trip of 40ms.
+// with the path's rate (100 Mbit/s, 20 Mbit/s for the deep buffer, 50 Mbit/s
+// for starlinkPaths); retransmits/op its retransmissions, and retransmit-%
+// their share of the data packets it sent; queue-wait-ms/pkt how long a
+// packet waited for the bottleneck on average, which is what the flow adds
+// to the path's round trip (40ms, 150ms for starlinkPaths).
 // BenchmarkSimulatedTransfer's 8MB are over before an algorithm settles, and
 // mostly measure how it starts; this measures how it carries on.
 //
@@ -197,7 +222,7 @@ func BenchmarkSimulatedSteadyState(b *testing.B) {
 		window = 15 * time.Second
 	)
 	seeds := make(map[string]uint64)
-	for _, p := range steadyPaths {
+	for _, p := range append(steadyPaths, starlinkPaths...) {
 		for _, cc := range []tcpip.CongestionControlOption{"cubic", "bbr"} {
 			b.Run(fmt.Sprintf("path=%s/cc=%s", p.name, cc), func(b *testing.B) {
 				var received, retransmits, offered, accepted uint64
@@ -239,6 +264,43 @@ func BenchmarkSimulatedSteadyState(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+// TestBBRStarlinkPaths checks that a BBR flow keeps at least half of the
+// link on each of starlinkPaths from the fifth to the twentieth second. Over
+// 24 seeds of BenchmarkSimulatedSteadyState, BBR's median is 77-94% of the
+// link on these paths and CUBIC's 3-27%; with late packets and RACK off,
+// CUBIC gets about what the user measured.
+func TestBBRStarlinkPaths(t *testing.T) {
+	const (
+		warmup = 5 * time.Second
+		window = 15 * time.Second
+	)
+	for _, p := range starlinkPaths {
+		t.Run(p.name, func(t *testing.T) {
+			n, err := p.network("bbr", 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer n.Close()
+			f, err := n.Dial()
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.Bulk()
+			n.RunFor(warmup)
+			r0 := f.Received()
+			n.RunFor(window)
+			if f.Err() != nil {
+				t.Fatal(f.Err())
+			}
+			used := float64(f.Received()-r0) / window.Seconds() / float64(p.rate)
+			t.Logf("link %.1f%% used", 100*used)
+			if used < 0.5 {
+				t.Errorf("link %.1f%% used, want at least 50%%", 100*used)
+			}
+		})
 	}
 }
 
