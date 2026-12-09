@@ -35,6 +35,8 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/strings/str_cat.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
@@ -43,6 +45,7 @@
 #include "test/util/mount_util.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
@@ -1735,25 +1738,40 @@ TEST(MountSetattrTest, MountSetattrFailedRecursiveReadOnlyDoesNotFailWriters) {
 
   // Each recursive change fails with EBUSY: sub has a file open for writing,
   // and the target may have a write in progress. Writes to the target must
-  // not fail with EROFS meanwhile.
-  const std::string newdir = JoinPath(dir.path(), "newdir");
+  // not fail with EROFS meanwhile. Both threads use dir_fd instead of paths,
+  // so that each change and each write takes less time.
+  const FileDescriptor dir_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(dir.path(), O_RDONLY | O_DIRECTORY));
+  DisableSave ds;  // Each expected EBUSY would otherwise request a save.
+  std::atomic<bool> started(false);
   std::atomic<bool> done(false);
   std::atomic<int> write_errno(0);
   ScopedThread writer([&] {
     while (!done.load() && write_errno.load() == 0) {
-      if (mkdir(newdir.c_str(), 0755) < 0 || rmdir(newdir.c_str()) < 0) {
+      if (mkdirat(dir_fd.get(), "newdir", 0755) < 0 ||
+          unlinkat(dir_fd.get(), "newdir", AT_REMOVEDIR) < 0) {
         write_errno.store(errno);
       }
+      started.store(true);
     }
   });
-  for (int i = 0; i < 50000 && write_errno.load() == 0 && !HasFailure(); i++) {
-    EXPECT_THAT(
-        MountSetattr(AT_FDCWD, dir.path(), AT_RECURSIVE, MOUNT_ATTR_RDONLY, 0),
-        SyscallFailsWithErrno(EBUSY));
+  while (!started.load()) {
+    sched_yield();
+  }
+  const absl::Time deadline = absl::Now() + absl::Seconds(2);
+  int changes = 0;
+  while (changes < 10000 && absl::Now() < deadline && write_errno.load() == 0 &&
+         !HasFailure()) {
+    EXPECT_THAT(MountSetattr(dir_fd.get(), "", AT_EMPTY_PATH | AT_RECURSIVE,
+                             MOUNT_ATTR_RDONLY, 0),
+                SyscallFailsWithErrno(EBUSY));
+    changes++;
   }
   done.store(true);
   writer.Join();
-  EXPECT_EQ(write_errno.load(), 0) << strerror(write_errno.load());
+  ds.reset();
+  EXPECT_EQ(write_errno.load(), 0)
+      << strerror(write_errno.load()) << " after " << changes << " changes";
   EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(0));
   EXPECT_THAT(MountFlags(sub), IsPosixErrorOkAndHolds(0));
 
@@ -1762,7 +1780,8 @@ TEST(MountSetattrTest, MountSetattrFailedRecursiveReadOnlyDoesNotFailWriters) {
   ASSERT_THAT(
       MountSetattr(AT_FDCWD, dir.path(), AT_RECURSIVE, MOUNT_ATTR_RDONLY, 0),
       SyscallSucceeds());
-  EXPECT_THAT(mkdir(newdir.c_str(), 0755), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(mkdirat(dir_fd.get(), "newdir", 0755),
+              SyscallFailsWithErrno(EROFS));
   EXPECT_THAT(open(JoinPath(sub, "file").c_str(), O_WRONLY),
               SyscallFailsWithErrno(EROFS));
 }

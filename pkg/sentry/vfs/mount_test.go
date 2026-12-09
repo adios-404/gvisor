@@ -792,8 +792,19 @@ func TestCheckBeginWriteWaitsForUndoableReadOnly(t *testing.T) {
 			go func() {
 				errc <- mnt.CheckBeginWrite()
 			}()
-			// Wait until the writer has found mnt read-only.
+			// Wait until the writer has found mnt read-only. A writer that
+			// returns without waiting may undo its increment of mnt.writers
+			// before this loop sees it, so also check errc.
+			deadline := time.Now().Add(10 * time.Second)
 			for mnt.writers.Load() != math.MinInt64+1 {
+				select {
+				case err := <-errc:
+					t.Fatalf("CheckBeginWrite returned %v before the change was kept or undone", err)
+				default:
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("writer did not find mnt read-only: writers = %#x", mnt.writers.Load())
+				}
 				runtime.Gosched()
 			}
 			select {

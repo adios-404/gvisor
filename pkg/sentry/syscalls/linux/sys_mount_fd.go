@@ -278,6 +278,9 @@ func MountSetattr(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (ui
 
 	// Must have CAP_SYS_ADMIN in the current mount namespace's associated user
 	// namespace.
+	//
+	// As on Linux, a Landlock domain does not refuse this call, although
+	// LandlockDomain.CheckMountChange refuses mount(2).
 	creds := t.Credentials()
 	if !creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, t.MountNamespace().Owner) {
 		return 0, nil, linuxerr.EPERM
