@@ -19,20 +19,24 @@
 package stack
 
 import (
-	"fmt"
-
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
+	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 	"gvisor.dev/gvisor/pkg/sentry/socket/plugin"
 	"gvisor.dev/gvisor/pkg/sentry/socket/plugin/cgo"
+	"gvisor.dev/gvisor/pkg/syserr"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	tcpipstack "gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 // Stack is a struct that interacts with third-party network stack.
 // It implements inet.Stack and plugin.PluginStack.
+//
+// The Sentry cannot read or change the configuration of the third-party stack.
+// Methods that do so fail with EACCES if they can return an error, and return
+// zero values if they cannot. The stack reports no statistics.
 type Stack struct {
-	inet.Stack
-
 	notifier *Notifier
 }
 
@@ -79,18 +83,163 @@ func (s *Stack) RemoveInterfaceAddr(context.Context, int32, inet.InterfaceAddr) 
 	return linuxerr.EACCES
 }
 
+// RemoveInterface implements inet.Stack.RemoveInterface.
+func (*Stack) RemoveInterface(context.Context, int32) error {
+	return linuxerr.EACCES
+}
+
+// SetInterface implements inet.Stack.SetInterface.
+func (*Stack) SetInterface(context.Context, *nlmsg.Message) *syserr.Error {
+	return syserr.ErrPermissionDenied
+}
+
 // SupportsIPv6 implements Stack.SupportsIPv6.
 func (s *Stack) SupportsIPv6() bool {
 	return true
 }
 
+// IPv6KeepAddrOnDown implements inet.Stack.IPv6KeepAddrOnDown.
+func (*Stack) IPv6KeepAddrOnDown() bool {
+	return false
+}
+
+// SetIPv6KeepAddrOnDown implements inet.Stack.SetIPv6KeepAddrOnDown.
+func (*Stack) SetIPv6KeepAddrOnDown(bool) error {
+	return linuxerr.EACCES
+}
+
+// TCPReceiveBufferSize implements inet.Stack.TCPReceiveBufferSize.
+func (*Stack) TCPReceiveBufferSize() (inet.TCPBufferSize, error) {
+	return inet.TCPBufferSize{}, linuxerr.EACCES
+}
+
+// SetTCPReceiveBufferSize implements inet.Stack.SetTCPReceiveBufferSize.
+func (*Stack) SetTCPReceiveBufferSize(inet.TCPBufferSize) error {
+	return linuxerr.EACCES
+}
+
+// TCPSendBufferSize implements inet.Stack.TCPSendBufferSize.
+func (*Stack) TCPSendBufferSize() (inet.TCPBufferSize, error) {
+	return inet.TCPBufferSize{}, linuxerr.EACCES
+}
+
+// SetTCPSendBufferSize implements inet.Stack.SetTCPSendBufferSize.
+func (*Stack) SetTCPSendBufferSize(inet.TCPBufferSize) error {
+	return linuxerr.EACCES
+}
+
+// TCPSACKEnabled implements inet.Stack.TCPSACKEnabled.
+func (*Stack) TCPSACKEnabled() (bool, error) {
+	return false, linuxerr.EACCES
+}
+
+// SetTCPSACKEnabled implements inet.Stack.SetTCPSACKEnabled.
+func (*Stack) SetTCPSACKEnabled(bool) error {
+	return linuxerr.EACCES
+}
+
+// TCPRecovery implements inet.Stack.TCPRecovery.
+func (*Stack) TCPRecovery() (inet.TCPLossRecovery, error) {
+	return 0, linuxerr.EACCES
+}
+
+// SetTCPRecovery implements inet.Stack.SetTCPRecovery.
+func (*Stack) SetTCPRecovery(inet.TCPLossRecovery) error {
+	return linuxerr.EACCES
+}
+
+// Statistics implements inet.Stack.Statistics.
+//
+// The third-party stack does not report statistics.
+func (*Stack) Statistics(any, string) error {
+	return linuxerr.EOPNOTSUPP
+}
+
+// RouteTable implements inet.Stack.RouteTable.
+func (*Stack) RouteTable() []inet.Route {
+	return nil
+}
+
+// RemoveRoute implements inet.Stack.RemoveRoute.
+func (*Stack) RemoveRoute(context.Context, *nlmsg.Message) *syserr.Error {
+	return syserr.ErrPermissionDenied
+}
+
+// NewRoute implements inet.Stack.NewRoute.
+func (*Stack) NewRoute(context.Context, *nlmsg.Message) *syserr.Error {
+	return syserr.ErrPermissionDenied
+}
+
+// Pause implements inet.Stack.Pause.
+func (*Stack) Pause() {}
+
+// Resume implements inet.Stack.Resume.
+func (*Stack) Resume() {}
+
+// Restore implements inet.Stack.Restore.
+func (*Stack) Restore() {}
+
+// ResetConfig implements inet.Stack.ResetConfig.
+func (*Stack) ResetConfig() {}
+
 // Destroy implements inet.Stack.Destroy.
 func (*Stack) Destroy() {
 }
 
-// EnableSaveRestore implements inet.Stack.EnableSaveRestore.
-func (*Stack) EnableSaveRestore() error {
-	return fmt.Errorf("s/r is not supported for plugin stack")
+// RegisteredEndpoints implements inet.Stack.RegisteredEndpoints.
+func (*Stack) RegisteredEndpoints() []tcpipstack.TransportEndpoint {
+	return nil
+}
+
+// CleanupEndpoints implements inet.Stack.CleanupEndpoints.
+func (*Stack) CleanupEndpoints() []tcpipstack.TransportEndpoint {
+	return nil
+}
+
+// RestoreCleanupEndpoints implements inet.Stack.RestoreCleanupEndpoints.
+func (*Stack) RestoreCleanupEndpoints([]tcpipstack.TransportEndpoint) {}
+
+// SetForwarding implements inet.Stack.SetForwarding.
+func (*Stack) SetForwarding(tcpip.NetworkProtocolNumber, bool) error {
+	return linuxerr.EACCES
+}
+
+// GetAllowExternalLoopbackTraffic implements
+// inet.Stack.GetAllowExternalLoopbackTraffic.
+func (*Stack) GetAllowExternalLoopbackTraffic(tcpip.NetworkProtocolNumber) (bool, error) {
+	return false, linuxerr.EACCES
+}
+
+// SetAllowExternalLoopbackTraffic implements
+// inet.Stack.SetAllowExternalLoopbackTraffic.
+func (*Stack) SetAllowExternalLoopbackTraffic(tcpip.NetworkProtocolNumber, bool) error {
+	return linuxerr.EACCES
+}
+
+// PortRange implements inet.Stack.PortRange.
+//
+// The Sentry does not know the ephemeral port range of the third-party stack,
+// so it reports 0, 0.
+func (*Stack) PortRange() (uint16, uint16) {
+	return 0, 0
+}
+
+// SetPortRange implements inet.Stack.SetPortRange.
+func (*Stack) SetPortRange(uint16, uint16) error {
+	return linuxerr.EACCES
+}
+
+// Stats implements inet.Stack.Stats.
+func (*Stack) Stats() tcpip.Stats {
+	return tcpip.Stats{}.FillIn()
+}
+
+// SetRemoveConf implements inet.Stack.SetRemoveConf.
+func (*Stack) SetRemoveConf(bool) {}
+
+// GetRemoveConf implements inet.Stack.GetRemoveConf.
+func (*Stack) GetRemoveConf() bool {
+	return false
 }
 
 func init() {

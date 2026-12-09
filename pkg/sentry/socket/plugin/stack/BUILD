@@ -34,6 +34,7 @@ go_library(
         "//pkg/sentry/kernel",
         "//pkg/sentry/ktime",
         "//pkg/sentry/socket",
+        "//pkg/sentry/socket/netlink/nlmsg",
         "//pkg/sentry/socket/plugin",
         "//pkg/sentry/socket/plugin/cgo",
         "//pkg/sentry/unimpl",
@@ -42,6 +43,7 @@ go_library(
         "//pkg/tcpip",
         "//pkg/tcpip/network/ipv4",
         "//pkg/tcpip/network/ipv6",
+        "//pkg/tcpip/stack",
         "//pkg/usermem",
         "//pkg/waiter",
         "@org_golang_x_sys//unix:go_default_library",
@@ -54,7 +56,15 @@ go_test(
     srcs = [
         "socket_noplugin_test.go",
         "socket_test.go",
+        "stack_test.go",
     ],
     embed = [":stack"],
-    deps = ["//pkg/waiter"],
+    deps = [
+        "//pkg/context",
+        "//pkg/errors/linuxerr",
+        "//pkg/sentry/inet",
+        "//pkg/tcpip/network/ipv4",
+        "//pkg/tcpip/network/ipv6",
+        "//pkg/waiter",
+    ],
 )
