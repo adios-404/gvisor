@@ -464,6 +464,7 @@ func (s *sender) sendAck() {
 
 // sendDSACK reports duplicate in the first SACK block without adding it to
 // the receiver's SACK history (RFC 2883 section 4).
+//
 // +checklocks:s.ep.mu
 func (s *sender) sendDSACK(duplicate header.SACKBlock) {
 	var blocks [1 + MaxSACKBlocks]header.SACKBlock
@@ -1320,7 +1321,11 @@ func (s *sender) detectLoss(seg *segment) (fastRetransmit bool) {
 		s.FastRecovery.HighRxt = s.SndUna - 1
 		// Do run SetPipe() to calculate the outstanding segments.
 		s.SetPipe()
-		s.state = tcpip.Disorder
+		// RTORecovery stays in effect until RACK enters recovery or the
+		// data sent before the retransmit timeout is acknowledged.
+		if s.state != tcpip.RTORecovery {
+			s.state = tcpip.Disorder
+		}
 		return false
 	}
 
@@ -1991,6 +1996,7 @@ func (s *sender) sendSegmentFromPacketBuffer(pkt *stack.PacketBuffer, flags head
 }
 
 // sendEmptyAck sends an ACK with the given sequence number and SACK blocks.
+//
 // +checklocks:s.ep.mu
 func (s *sender) sendEmptyAck(seq seqnum.Value, sackBlocks []header.SACKBlock) tcpip.Error {
 	s.LastSendTime = s.ep.stack.Clock().NowMonotonic()

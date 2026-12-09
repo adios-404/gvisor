@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
@@ -56,6 +57,11 @@ const (
 	// them, except the reopen of a special file such as a device.
 	HostFSReadOnly
 
+	// HostFSReadWriteExistingFiles means that the Sentry can also change
+	// the mode and the owner of a host file. It cannot create, rename or
+	// remove a host file.
+	HostFSReadWriteExistingFiles
+
 	// HostFSReadWrite means that the Sentry can look up, create, rename and
 	// remove host files and directories, and can change their metadata.
 	HostFSReadWrite
@@ -68,6 +74,8 @@ func (a HostFSAccess) String() string {
 		return "none"
 	case HostFSReadOnly:
 		return "readonly"
+	case HostFSReadWriteExistingFiles:
+		return "readwriteexistingfiles"
 	case HostFSReadWrite:
 		return "readwrite"
 	default:
@@ -81,6 +89,8 @@ type Options struct {
 	HostNetwork           bool
 	HostNetworkRawSockets bool
 	HostFS                HostFSAccess
+	NoMadvFree            bool
+	CheckpointDirectIO    bool
 	ProcSelfFD            uint32
 	ProfileEnable         bool
 	NVProxy               bool
@@ -107,6 +117,22 @@ func HostVendorSyscalls() precompiledseccomp.VarSyscallNumbers {
 	return precompiledseccomp.HostSupportedVariableSyscallNumbers(vendorSyscalls)
 }
 
+// HostSupportsMadvFree returns true if the host supports madvise(MADV_FREE)
+// on private anonymous memory.
+//
+// Notably, it is not supported in nested gVisor.
+func HostSupportsMadvFree() (bool, error) {
+	page, err := unix.Mmap(-1, 0, os.Getpagesize(), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
+	if err != nil {
+		return false, fmt.Errorf("cannot map a page to probe madvise(MADV_FREE): %w", err)
+	}
+	supported := unix.Madvise(page, unix.MADV_FREE) == nil
+	if err := unix.Munmap(page); err != nil {
+		return false, fmt.Errorf("cannot unmap the page that probed madvise(MADV_FREE): %w", err)
+	}
+	return supported, nil
+}
+
 // isInstrumentationEnabled returns whether there are any
 // instrumentation-specific filters enabled.
 func isInstrumentationEnabled() bool {
@@ -126,6 +152,8 @@ func (opt Options) ConfigKey() string {
 	fmt.Fprintf(&sb, "HostNetwork=%t ", opt.HostNetwork)
 	fmt.Fprintf(&sb, "HostNetworkRawSockets=%t ", opt.HostNetworkRawSockets)
 	fmt.Fprintf(&sb, "HostFS=%v ", opt.HostFS)
+	fmt.Fprintf(&sb, "NoMadvFree=%t ", opt.NoMadvFree)
+	fmt.Fprintf(&sb, "CheckpointDirectIO=%t ", opt.CheckpointDirectIO)
 	fmt.Fprintf(&sb, "ProfileEnable=%t ", opt.ProfileEnable)
 	fmt.Fprintf(&sb, "Instrumentation=%t ", isInstrumentationEnabled())
 	fmt.Fprintf(&sb, "NVProxy=%t ", opt.NVProxy)
@@ -154,6 +182,9 @@ func Warnings(opt Options) []string {
 	}
 	if opt.HostFS != HostFSNone {
 		warnings = append(warnings, "host filesystem enabled: syscall filters less restrictive!")
+	}
+	if opt.CheckpointDirectIO {
+		warnings = append(warnings, "direct I/O checkpoints enabled: syscall filters less restrictive!")
 	}
 	if isInstrumentationEnabled() {
 		warnings = append(warnings, "instrumentation enabled: syscall filters less restrictive!")
@@ -219,6 +250,18 @@ func rules(opt Options, vars precompiledseccomp.Values) (seccomp.SyscallRules, s
 	}
 	if opt.HostFS != HostFSNone {
 		s.Merge(hostFilesystemFilters(opt.HostFS, vars))
+	}
+	if opt.HostFS == HostFSReadWrite && (opt.NVProxy || opt.TPUProxy || opt.RDMAProxy) {
+		s.Merge(devGoferFilters())
+	}
+	if !opt.HostNetwork {
+		s.Merge(netstackLinkFilters())
+	}
+	if opt.NoMadvFree {
+		s.Merge(madvDontNeedFilters())
+	}
+	if opt.CheckpointDirectIO {
+		s.Merge(checkpointAIOFilters())
 	}
 	if opt.NVProxy {
 		s.Merge(nvproxy.Filters(opt.NVProxyCaps))

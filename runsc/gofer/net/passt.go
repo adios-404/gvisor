@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"time"
 
@@ -157,7 +158,7 @@ func passtFramePayload(frame []byte) ([]byte, bool) {
 // address-only check. Malformed packets are not allowed.
 func passtPacketAllowed(f *egressfilter.Filter, pkt []byte) bool {
 	var (
-		dst      tcpip.Address
+		dst      netip.Addr
 		proto    tcpip.TransportProtocolNumber
 		payload  []byte
 		hasPorts bool
@@ -357,6 +358,7 @@ func (n *Netgofer) runPasstMode(conf *config.Config) subcommands.ExitStatus {
 		if err := netgoferfilter.Install(netgoferfilter.Options{
 			ProfileEnabled: conf.ProfileEnable || n.profileEnabled,
 			CgoEnabled:     config.CgoEnabled,
+			Mode:           netgoferfilter.PasstMode,
 		}); err != nil {
 			log.Warningf("Failed to install seccomp filters: %v", err)
 			return subcommands.ExitFailure

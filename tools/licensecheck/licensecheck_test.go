@@ -133,6 +133,16 @@ func TestLLVMSourceDependency(t *testing.T) {
 	}
 }
 
+func TestRejectPipExtension(t *testing.T) {
+	graph, err := parseModGraph(`{"extensionUsages":[{"key":"@@rules_python+//python/extensions:pip.bzl%pip","used_repos":["python_tools"]}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := graph.repoRefs(); err == nil || !strings.Contains(err.Error(), "requires wheel license auditing") {
+		t.Fatalf("repoRefs = %v, want unaudited pip extension error", err)
+	}
+}
+
 func TestModuleLicenses(t *testing.T) {
 	const prefix = "example.com/module@v1.0.0/"
 	for _, test := range []struct {
@@ -328,7 +338,7 @@ func TestClassify(t *testing.T) {
 			t.Errorf("%s: classify = %v, want %v", test.name, got, test.want)
 		}
 		for _, license := range got {
-			if !knownLicenses[license] {
+			if _, ok := knownLicenses[license]; !ok {
 				t.Errorf("%s: classify returned unknown license %q", test.name, license)
 			}
 		}

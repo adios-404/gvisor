@@ -1085,6 +1085,8 @@ func (s *statusFD) Generate(ctx context.Context, buf *bytes.Buffer) error {
 		fmt.Fprintf(buf, "VmHWM:\t%d kB\n", mm.MaxResidentSetSize()>>10)
 		fmt.Fprintf(buf, "VmRSS:\t%d kB\n", rss>>10)
 		fmt.Fprintf(buf, "VmData:\t%d kB\n", mm.VirtualDataSize()>>10)
+		// The sentry never swaps application memory out.
+		fmt.Fprintf(buf, "VmSwap:\t0 kB\n")
 	}
 
 	fmt.Fprintf(buf, "Threads:\t%d\n", s.task.ThreadGroup().Count())
@@ -1129,6 +1131,9 @@ type ioUsage interface {
 type ioData struct {
 	kernfs.DynamicBytesFile
 
+	// task is the task whose /proc/[pid] directory contains the file.
+	task *kernel.Task
+
 	ioUsage
 }
 
@@ -1136,6 +1141,9 @@ var _ dynamicInode = (*ioData)(nil)
 
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (i *ioData) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	if err := kernel.CheckLandlockTaskAccess(ctx, i.task); err != nil {
+		return err
+	}
 	io := usage.IO{}
 	io.Accumulate(i.IOUsage())
 
@@ -1580,6 +1588,9 @@ func (s *namespaceSymlink) getInode(t *kernel.Task) *nsfs.Inode {
 
 // Readlink implements kernfs.Inode.Readlink.
 func (s *namespaceSymlink) Readlink(ctx context.Context, mnt *vfs.Mount) (string, error) {
+	if err := kernel.CheckLandlockTaskAccess(ctx, s.task); err != nil {
+		return "", err
+	}
 	if err := checkTaskState(s.task); err != nil {
 		return "", err
 	}
@@ -1597,6 +1608,9 @@ func (s *namespaceSymlink) Readlink(ctx context.Context, mnt *vfs.Mount) (string
 
 // Getlink implements kernfs.Inode.Getlink.
 func (s *namespaceSymlink) Getlink(ctx context.Context, mnt *vfs.Mount) (vfs.VirtualDentry, string, error) {
+	if err := kernel.CheckLandlockTaskAccess(ctx, s.task); err != nil {
+		return vfs.VirtualDentry{}, "", err
+	}
 	if err := checkTaskState(s.task); err != nil {
 		return vfs.VirtualDentry{}, "", err
 	}

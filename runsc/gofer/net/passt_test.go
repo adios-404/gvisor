@@ -18,12 +18,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
-	"runtime"
-	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -35,6 +36,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/runsc/config"
 	egressfilter "gvisor.dev/gvisor/runsc/gofer/net/egressfilter"
+	netgoferfilter "gvisor.dev/gvisor/runsc/gofer/net/filter"
 )
 
 // testIPv4Pkt returns an IPv4 packet from the sandbox to dst with the given
@@ -46,8 +48,8 @@ func testIPv4Pkt(dst [4]byte, proto tcpip.TransportProtocolNumber, l4 []byte, fr
 		TTL:            64,
 		Protocol:       uint8(proto),
 		FragmentOffset: fragOffset,
-		SrcAddr:        tcpip.AddrFrom4([4]byte{10, 0, 2, 15}),
-		DstAddr:        tcpip.AddrFrom4(dst),
+		SrcAddr:        netip.AddrFrom4([4]byte{10, 0, 2, 15}),
+		DstAddr:        netip.AddrFrom4(dst),
 	})
 	copy(pkt[header.IPv4MinimumSize:], l4)
 	return pkt
@@ -362,11 +364,11 @@ func TestPasstPacketAllowed(t *testing.T) {
 		PayloadLength:     header.TCPMinimumSize,
 		TransportProtocol: header.TCPProtocolNumber,
 		HopLimit:          64,
-		DstAddr:           tcpip.AddrFrom16([16]byte{0xfe, 0x80, 15: 1}),
+		DstAddr:           netip.AddrFrom16([16]byte{0xfe, 0x80, 15: 1}),
 	})
 	copy(ipv6TCP[header.IPv6MinimumSize:], testTCP(80))
 	ipv6TCPPublic := append([]byte(nil), ipv6TCP...)
-	header.IPv6(ipv6TCPPublic).SetDestinationAddress(tcpip.AddrFrom16([16]byte{0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 15: 0x88}))
+	header.IPv6(ipv6TCPPublic).SetDestinationAddress(netip.AddrFrom16([16]byte{0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 15: 0x88}))
 	// A 60-byte IPv6 packet that claims a 1000-byte payload. The filter must
 	// reject it without reading past the packet.
 	ipv6BadLen := append([]byte(nil), ipv6TCPPublic...)
@@ -444,7 +446,7 @@ func TestRunPasstModeIPv6BadPayloadLength(t *testing.T) {
 		PayloadLength:     0xffff,
 		TransportProtocol: header.TCPProtocolNumber,
 		HopLimit:          64,
-		DstAddr:           tcpip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 15: 1}),
+		DstAddr:           netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 15: 1}),
 	})
 	allowed := testIPv4Packet("allowed")
 	for _, pkt := range [][]byte{bad, allowed} {
@@ -509,38 +511,106 @@ func TestRunPasstModeBadFrameLength(t *testing.T) {
 	}
 }
 
-// waitForStartupGoroutines waits until goroutines that some test binaries
-// start at process startup have finished. For example, google3 test binaries
-// run toollog.SyslogOnStart, which calls getuid(2). The netgofer seccomp
-// filter does not allow getuid, so the child would be killed if that goroutine
-// ran after the filter is installed. A goroutine that has not run yet shows
-// only its wrapper (toollog.Init.gowrap1), so match on the package name.
-func waitForStartupGoroutines() {
-	buf := make([]byte, 1<<20)
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		n := runtime.Stack(buf, true /* all */)
-		if !strings.Contains(string(buf[:n]), "/toollog.") {
-			return
-		}
+// beforeSeccompChild runs in the child processes of the seccomp tests before
+// they install seccomp filters. A test file for a specific build environment
+// can set it to wait for startup work that makes syscalls that the filters do
+// not allow. Keep this variable even if it is not reassigned in this
+// repository.
+var beforeSeccompChild = func() {}
+
+// seccompChildEnv is set in the child processes of the seccomp tests. Its
+// value selects what the child does.
+const seccompChildEnv = "NETGOFER_TEST_CHILD_ROLE"
+
+// Values of seccompChildEnv.
+const (
+	// seccompChildPasstForward runs passt mode on FDs 3 and 4.
+	seccompChildPasstForward = "passt-forward"
+
+	// seccompChildPasstSocket runs passt mode on FDs 3 and 4, then calls
+	// socket(2).
+	seccompChildPasstSocket = "passt-socket"
+
+	// seccompChildProxySocket installs the proxy mode seccomp filters, then
+	// calls socket(2).
+	seccompChildProxySocket = "proxy-socket"
+)
+
+// TestMain runs the tests of this package, or a child process of the seccomp
+// tests if seccompChildEnv is set.
+func TestMain(m *testing.M) {
+	if role := os.Getenv(seccompChildEnv); role != "" {
+		runSeccompChild(role)
 	}
+	os.Exit(m.Run())
 }
 
-func TestRunPasstModeWithSeccomp(t *testing.T) {
-	if os.Getenv("NETGOFER_PASST_SECCOMP_CHILD") == "1" {
-		log.SetLevel(log.Info)
-		waitForStartupGoroutines()
+// runSeccompChild runs a child process of the seccomp tests. It does not
+// return.
+func runSeccompChild(role string) {
+	log.SetLevel(log.Info)
+	beforeSeccompChild()
+	switch role {
+	case seccompChildPasstForward:
 		n := &Netgofer{
 			udsFD:   3,
 			passtFD: 4,
 		}
 		os.Exit(int(n.runPasstMode(&config.Config{})))
+	case seccompChildPasstSocket:
+		// The kernel writes a core dump when seccomp kills the process with
+		// SIGSYS. Make the process not dumpable to prevent it.
+		if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
+			fmt.Fprintf(os.Stderr, "prctl(PR_SET_DUMPABLE, 0) failed: %v\n", err)
+			os.Exit(1)
+		}
+		ready := make(chan struct{})
+		n := &Netgofer{
+			udsFD:   3,
+			passtFD: 4,
+			ready:   ready,
+		}
+		go func() {
+			os.Exit(int(n.runPasstMode(&config.Config{})))
+		}()
+		<-ready
+		_, _, _ = unix.RawSyscall(unix.SYS_SOCKET, unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+		os.Exit(0)
+	case seccompChildProxySocket:
+		if err := netgoferfilter.Install(netgoferfilter.Options{
+			CgoEnabled: config.CgoEnabled,
+			Mode:       netgoferfilter.ProxyMode,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "Install() failed: %v\n", err)
+			os.Exit(2)
+		}
+		fd, _, errno := unix.RawSyscall(unix.SYS_SOCKET, unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+		if errno != 0 {
+			// The filter allows write(2).
+			fmt.Fprintf(os.Stderr, "socket() failed: %v\n", errno)
+			os.Exit(3)
+		}
+		_, _, _ = unix.RawSyscall(unix.SYS_CLOSE, fd, 0, 0)
+		os.Exit(0)
+	default:
+		fmt.Fprintf(os.Stderr, "unknown %s value: %q\n", seccompChildEnv, role)
+		os.Exit(1)
 	}
+}
 
+// seccompChildCommand returns a command that runs this test binary as a child
+// process of the seccomp tests.
+func seccompChildCommand(role string) *exec.Cmd {
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), seccompChildEnv+"="+role, "GOTRACEBACK=system")
+	return cmd
+}
+
+func TestRunPasstModeWithSeccomp(t *testing.T) {
 	udsFD, passtFD, peers := newPasstSocketPairs(t)
 	udsFile := os.NewFile(uintptr(udsFD), "uds")
 	passtFile := os.NewFile(uintptr(passtFD), "passt")
-	cmd := exec.Command(os.Args[0], "-test.run=^TestRunPasstModeWithSeccomp$")
-	cmd.Env = append(os.Environ(), "NETGOFER_PASST_SECCOMP_CHILD=1", "GOTRACEBACK=system")
+	cmd := seccompChildCommand(seccompChildPasstForward)
 	cmd.ExtraFiles = []*os.File{udsFile, passtFile}
 	var out bytes.Buffer
 	cmd.Stdout = &out
@@ -566,6 +636,14 @@ func TestRunPasstModeWithSeccomp(t *testing.T) {
 	// ready signal is needed. The child reads them after it installs seccomp.
 	verifyPasstRoundTrip(t, peers)
 
+	// netgofer drops a packet to a destination that the egress filter does
+	// not allow, logs the drop, and forwards the packets that follow.
+	blocked := testIPv4Pkt([4]byte{169, 254, 169, 254}, header.TCPProtocolNumber, testTCP(80), 0)
+	if _, err := peers.sentry.Write(blocked); err != nil {
+		t.Fatalf("writing to the sandbox socket failed: %v", err)
+	}
+	verifyPasstRoundTrip(t, peers)
+
 	_ = peers.sentry.Close()
 	waited = true
 	if err := cmd.Wait(); err != nil {
@@ -575,4 +653,31 @@ func TestRunPasstModeWithSeccomp(t *testing.T) {
 		}
 		t.Fatalf("cmd.Wait() failed: %v", err)
 	}
+
+	t.Run("blocks_socket_syscall", func(t *testing.T) {
+		// Control: the proxy mode allowlist permits socket(AF_INET, SOCK_STREAM|...).
+		ctrl := seccompChildCommand(seccompChildProxySocket)
+		if out, err := ctrl.CombinedOutput(); err != nil {
+			t.Fatalf("proxy control child failed: %v; output:\n%s", err, out)
+		}
+
+		// runPasstMode must install the passt mode allowlist, which kills the
+		// child with SIGSYS when it invokes socket().
+		udsFD, passtFD, _ := newPasstSocketPairs(t)
+		udsFile := os.NewFile(uintptr(udsFD), "uds")
+		passtFile := os.NewFile(uintptr(passtFD), "passt")
+		child := seccompChildCommand(seccompChildPasstSocket)
+		child.ExtraFiles = []*os.File{udsFile, passtFile}
+		out, err := child.CombinedOutput()
+		_ = udsFile.Close()
+		_ = passtFile.Close()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			t.Fatalf("socket child err = %v, want SIGSYS ExitError; output:\n%s", err, out)
+		}
+		ws := exitErr.Sys().(syscall.WaitStatus)
+		if !ws.Signaled() || ws.Signal() != syscall.SIGSYS {
+			t.Fatalf("socket child status = %v (signal %v), want SIGSYS; output:\n%s", ws, ws.Signal(), out)
+		}
+	})
 }
