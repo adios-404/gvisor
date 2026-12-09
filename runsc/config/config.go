@@ -314,6 +314,10 @@ type Config struct {
 	// duration of the container execution. Requires ProfileEnabled.
 	ProfileHeap string `flag:"profile-heap"`
 
+	// ProfileHeapRate sets the Sentry's heap sampling interval in bytes.
+	// Zero keeps the Go runtime default. Requires ProfileEnable when nonzero.
+	ProfileHeapRate int `flag:"profile-heap-rate"`
+
 	// ProfileMutex collects a mutex profile to the passed file for the
 	// duration of the container execution. Requires ProfileEnabled.
 	ProfileMutex string `flag:"profile-mutex"`
@@ -391,10 +395,17 @@ type Config struct {
 	// asynchronous I/O operations.
 	IOUring bool `flag:"iouring"`
 
+	// Landlock controls whether the Landlock syscalls are available. See
+	// LandlockMode.
+	Landlock LandlockMode `flag:"landlock"`
+
 	// DirectFS sets up the sandbox to directly access/mutate the filesystem from
 	// the sentry. Sentry runs with escalated privileges. Gofer process still
 	// exists, but is mostly idle. Not supported in rootless mode.
 	DirectFS bool `flag:"directfs"`
+
+	// Checkpointable tells which kinds of checkpoint the sandbox can take.
+	Checkpointable Checkpointable `flag:"checkpointable"`
 
 	// AppHugePages enables support for application huge pages.
 	AppHugePages bool `flag:"app-huge-pages"`
@@ -658,6 +669,12 @@ func (c *Config) Validate() error {
 	}
 	if c.ProfileCPU != "" && !c.ProfileEnable {
 		return fmt.Errorf("profile-cpu flag requires enabling profiling with profile flag")
+	}
+	if c.ProfileHeapRate < 0 {
+		return fmt.Errorf("profile-heap-rate must be >= 0")
+	}
+	if c.ProfileHeapRate != 0 && !c.ProfileEnable {
+		return fmt.Errorf("profile-heap-rate flag requires enabling profiling with profile flag")
 	}
 	if c.ProfileHeap != "" && !c.ProfileEnable {
 		return fmt.Errorf("profile-heap flag requires enabling profiling with profile flag")
@@ -1607,6 +1624,54 @@ func (o Overlay2) Medium() OverlayMedium {
 	return o.medium
 }
 
+// Checkpointable tells which kinds of checkpoint a sandbox can take.
+type Checkpointable int
+
+// Checkpointable values.
+const (
+	// CheckpointableDefault allows checkpoints without `O_DIRECT`.
+	CheckpointableDefault Checkpointable = iota
+
+	// CheckpointableDirectIO also allows checkpoints that write with
+	// `O_DIRECT`.
+	CheckpointableDirectIO
+)
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (c *Checkpointable) Set(v string) error {
+	switch v {
+	case "default":
+		*c = CheckpointableDefault
+	case "directio":
+		*c = CheckpointableDirectIO
+	default:
+		return fmt.Errorf("invalid checkpointable value %q", v)
+	}
+	return nil
+}
+
+// Ptr returns a pointer to a copy of c.
+func (c Checkpointable) Ptr() *Checkpointable {
+	return &c
+}
+
+// Get implements flag.Getter.
+func (c *Checkpointable) Get() any {
+	return *c
+}
+
+// String implements flag.Value.
+func (c Checkpointable) String() string {
+	switch c {
+	case CheckpointableDefault:
+		return "default"
+	case CheckpointableDirectIO:
+		return "directio"
+	default:
+		panic(fmt.Sprintf("invalid checkpointable value %d", c))
+	}
+}
+
 // HostSettingsPolicy dictates how host settings should be handled.
 type HostSettingsPolicy int
 
@@ -1970,6 +2035,57 @@ func (p SignalUnkillablePolicy) String() string {
 		return "linux"
 	default:
 		panic(fmt.Sprintf("invalid signal unkillable policy %d", p))
+	}
+}
+
+// LandlockMode tells whether the Landlock syscalls are available in the
+// sandbox.
+type LandlockMode int
+
+// LandlockMode values.
+const (
+	// LandlockDisabled makes the Landlock syscalls fail with ENOSYS.
+	LandlockDisabled LandlockMode = iota
+
+	// LandlockEnabled makes the Landlock syscalls available. A task that has
+	// restricted itself fails the filesystem operations that the sentry does
+	// not check against its Landlock domain.
+	LandlockEnabled
+)
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (m *LandlockMode) Set(v string) error {
+	switch v {
+	case "disabled":
+		*m = LandlockDisabled
+	case "enabled":
+		*m = LandlockEnabled
+	default:
+		return fmt.Errorf("invalid landlock mode %q (must be one of: disabled, enabled)", v)
+	}
+	return nil
+}
+
+// Ptr returns a pointer to m.
+// Useful in flag declaration line.
+func (m LandlockMode) Ptr() *LandlockMode {
+	return &m
+}
+
+// Get implements flag.Getter.
+func (m *LandlockMode) Get() any {
+	return *m
+}
+
+// String implements flag.Value.
+func (m LandlockMode) String() string {
+	switch m {
+	case LandlockDisabled:
+		return "disabled"
+	case LandlockEnabled:
+		return "enabled"
+	default:
+		panic(fmt.Sprintf("invalid landlock mode %d", m))
 	}
 }
 

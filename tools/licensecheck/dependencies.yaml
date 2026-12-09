@@ -6,6 +6,8 @@
 # by --mode=fetch, so you can hand-edit the file for these.
 # license_source selects an immutable upstream notice for a pinned binary artifact;
 # changing its artifact URL/hash requires renewing that explicit source audit.
+# A local LicenseRef records terms reviewed from the artifact itself.
+# Re-audit these terms when the artifact URL or SHA256 changes.
 - dependency: abseil-cpp
   version: https://github.com/abseil/abseil-cpp/releases/download/20260817.0/abseil-cpp-20260817.0.tar.gz
   retrieved: "2026-10-06"
@@ -90,6 +92,12 @@
   commit: 3de43ed45e1c7923d53c4db56ca3de3e46601580
   sha256: 37cdfbc6faefea94f7b37760a305c98c08981116c2bc9e821e3b423221fad8c8
   license: Apache-2.0
+- dependency: buildifier_prebuilt
+  version: https://github.com/keith/buildifier-prebuilt/releases/download/8.5.1.4/buildifier-prebuilt.8.5.1.4.tar.gz
+  retrieved: "2026-11-20"
+  commit: 2d23069a6f2111875011df0e776942b2ca3c1a8d
+  sha256: bc0a95ad65808ce60dda3bf9e30865568021842fbef95191599fb0325347f90b
+  license: MIT
 - dependency: buildkite_pipeline_schema
   version: https://raw.githubusercontent.com/buildkite/pipeline-schema/3413455899dadd5f721f481ca247bc55e78bf5b9/schema.json
   retrieved: "2026-10-26"
@@ -728,6 +736,12 @@
   commit: 217fd62d44a79db8f842113234ae9383b8374983
   sha256: b5922c5ceedb86debbb05a3c2c78616273c9f45f127dada540dbb1a61d7e0b02
   license: Apache-2.0
+- dependency: github.com/rakyll/hey
+  version: v0.1.5
+  retrieved: "2026-10-21"
+  commit: e64ec7a3ad1ef8bc828fe61e1fb324cc2e74c604
+  sha256: f5354b335ebda92ca7829cab90b6134daae4bf4e1d90ebc705fd3d7a529bcf0a
+  license: Apache-2.0
 - dependency: github.com/sirupsen/logrus
   version: v1.9.3
   retrieved: "2026-08-27"
@@ -882,6 +896,12 @@
   commit: 3f62bf119e84c6e35e8518a2958089ade622d1a3
   sha256: 856c916b92f1fc5b53983c04f6249f632f56c47ebc003bbcdfc503500dfb58b8
   license: BSD-3-Clause
+- dependency: golang.org/x/crypto/x509roots/fallback
+  version: v0.0.0-20261123192653-4dc4fb521066
+  retrieved: "2026-11-27"
+  commit: 4dc4fb521066771bf29f551e6bc3912493c58b7c
+  sha256: 6eb20fcbf98a5c09b60ae18e617bd8c914bee1c192c6569b52ac40c6b64f7236
+  license: BSD-3-Clause
 - dependency: golang.org/x/exp
   version: v0.0.0-20250711185948-6ae5c78190dc
   retrieved: "2026-08-27"
@@ -1002,12 +1022,6 @@
   commit: a6b4a9f00b36c19af9997d68a1cf6e0b5b3d032c
   sha256: acc5c7c0fbed855c4aaa2d7c3c36fb82b0c15c28f4e151e3f679c2fc0aa404af
   license: Apache-2.0
-- dependency: google_root_pem
-  version: https://pki.goog/roots.pem
-  retrieved: "2026-08-25"
-  commit: ""
-  sha256: ""
-  license: NOASSERTION
 - dependency: googletest
   version: https://github.com/google/googletest/releases/download/v1.18.0/googletest-1.18.0.tar.gz
   retrieved: "2026-10-06"
@@ -1119,10 +1133,10 @@
     - BSD-3-Clause
     - CC0-1.0
 - dependency: llvm
-  version: https://github.com/hermeticbuild/hermetic-llvm/releases/download/v0.8.26/hermetic-llvm-v0.8.26.tar.gz
-  retrieved: "2026-11-12"
-  commit: 53ff474eae0a3e617ce615dec635c4b38db495c8
-  sha256: b00dbcf7fdfa111ee9ea763b76b775e627696c27bc552cf63e74e0ea8e2ddfb7
+  version: https://github.com/hermeticbuild/hermetic-llvm/releases/download/v0.8.27/hermetic-llvm-v0.8.27.tar.gz
+  retrieved: "2026-11-13"
+  commit: c44867b992ec69b6caa2d2778e327e9c8fd85e4c
+  sha256: 54f3c47b5a8aef7bf8922fc2333d6d221fb6101102a447c95035da0f549f1460
   license: MIT
 - dependency: llvm-project
   version: https://github.com/hermeticbuild/llvm-redist/releases/download/llvmorg-23.1.2-r1/llvm-project-23.1.2.src.tar.zst
@@ -1313,6 +1327,12 @@
   sha256: 58d31d097b72207702458bcd5927337e3428bad3f97d3075ff6c7b4ca13ecf50
   license: GPL-2.0-only
   license_source: https://raw.githubusercontent.com/qemu/qemu/98b060da3a4f92b2a994ead5b16a87e783baf77c/COPYING
+- dependency: rt_tests
+  version: https://www.kernel.org/pub/linux/utils/rt-tests/rt-tests-2.11.tar.xz
+  retrieved: "2026-11-02"
+  commit: ""
+  sha256: c01ce99d4b86a99ef83fb75ddc97ddd7669eb85996a2c35bc9ad9e83ecad47bc
+  license: GPL-2.0-only
 - dependency: rules_cc
   version: https://github.com/bazelbuild/rules_cc/releases/download/0.2.25/rules_cc-0.2.25.tar.gz
   retrieved: "2026-10-02"

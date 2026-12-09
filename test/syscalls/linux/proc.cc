@@ -75,6 +75,7 @@
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/strip.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
@@ -1683,6 +1684,39 @@ TEST(ProcPidFdInfo, DifferentUserPtrace) {
   });
 }
 
+// Reading /proc/self/fdinfo/N must not keep the file open after N is closed.
+TEST(ProcSelfFdInfo, ReadDoesNotDelayClose) {
+  int fds[2];
+  ASSERT_THAT(pipe2(fds, O_NONBLOCK), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  FileDescriptor wfd(fds[1]);
+
+  ASSERT_NO_ERRNO_AND_VALUE(
+      GetContents(absl::StrCat("/proc/self/fdinfo/", wfd.get())));
+  ASSERT_THAT(close(wfd.release()), SyscallSucceeds());
+
+  // The write end is closed, so the reader sees EOF rather than EAGAIN.
+  char c;
+  EXPECT_THAT(read(rfd.get(), &c, 1), SyscallSucceedsWithValue(0));
+}
+
+// Following /proc/self/fd/N must not keep the file open after N is closed.
+TEST(ProcSelfFd, FollowDoesNotDelayClose) {
+  int fds[2];
+  ASSERT_THAT(pipe2(fds, O_NONBLOCK), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  FileDescriptor wfd(fds[1]);
+
+  struct stat st;
+  ASSERT_THAT(stat(absl::StrCat("/proc/self/fd/", wfd.get()).c_str(), &st),
+              SyscallSucceeds());
+  ASSERT_THAT(close(wfd.release()), SyscallSucceeds());
+
+  // The write end is closed, so the reader sees EOF rather than EAGAIN.
+  char c;
+  EXPECT_THAT(read(rfd.get(), &c, 1), SyscallSucceedsWithValue(0));
+}
+
 TEST(ProcSelfExe, Absolute) {
   auto exe = ASSERT_NO_ERRNO_AND_VALUE(ReadLink("/proc/self/exe"));
   EXPECT_EQ(exe[0], '/');
@@ -2612,6 +2646,18 @@ TEST(ProcPidStatTest, VmStats) {
   EXPECT_TRUE(IsDigits(data_str.substr(0, data_str.length() - 3))) << data_str;
   // ... which is not 0.
   EXPECT_NE('0', data_str[0]);
+
+  // VmSwap is present, and may be 0.
+  const auto swap_it = status.find("VmSwap");
+  ASSERT_NE(swap_it, status.end());
+
+  absl::string_view swap_str(swap_it->second);
+
+  // Room for the " kB" suffix plus at least one digit.
+  ASSERT_GT(swap_str.length(), 3);
+  EXPECT_TRUE(absl::EndsWith(swap_str, " kB"));
+  // Everything else is part of a number.
+  EXPECT_TRUE(IsDigits(swap_str.substr(0, swap_str.length() - 3))) << swap_str;
 }
 
 // Hold /proc/[pid]/stat open across reap; a successful read must not start
@@ -2690,6 +2736,78 @@ TEST(ProcPidStatTest, ReapedTaskNeverReportsPIDZero) {
   reader3.Join();
   reader4.Join();
   EXPECT_FALSE(reported_zero.load(std::memory_order_relaxed));
+}
+
+// Returns the value of a "<field>:\t<n> kB" entry in parsed /proc/self/status.
+PosixErrorOr<uint64_t> ParseProcStatusKB(
+    const absl::btree_map<std::string, std::string>& status,
+    absl::string_view field) {
+  const auto it = status.find(field);
+  if (it == status.end()) {
+    return PosixError(ENOENT, absl::StrCat(field, " not found"));
+  }
+  absl::string_view number = it->second;
+  uint64_t kb;
+  if (!absl::ConsumeSuffix(&number, " kB") || !absl::SimpleAtoi(number, &kb)) {
+    return PosixError(EINVAL, absl::StrCat(field, ": ", it->second));
+  }
+  return kb;
+}
+
+PosixErrorOr<uint64_t> ProcSelfStatusKB(absl::string_view field) {
+  ASSIGN_OR_RETURN_ERRNO(std::string contents,
+                         GetContents("/proc/self/status"));
+  absl::btree_map<std::string, std::string> status;
+  ASSIGN_OR_RETURN_ERRNO(status, ParseProcStatus(contents));
+  return ParseProcStatusKB(status, field);
+}
+
+// VmHWM is the peak resident set size: it stays above VmRSS after memory is
+// released.
+TEST(ProcPidStatusTest, VmHWM) {
+  constexpr uint64_t kMappingKB = 64 * 1024;
+  uint64_t rss_mapped = 0;
+  {
+    const Mapping mapping = ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(
+        kMappingKB * 1024, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_POPULATE));
+    rss_mapped = ASSERT_NO_ERRNO_AND_VALUE(ProcSelfStatusKB("VmRSS"));
+  }
+  const std::string contents =
+      ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/self/status"));
+  const auto status = ASSERT_NO_ERRNO_AND_VALUE(ParseProcStatus(contents));
+  const uint64_t hwm =
+      ASSERT_NO_ERRNO_AND_VALUE(ParseProcStatusKB(status, "VmHWM"));
+  const uint64_t rss =
+      ASSERT_NO_ERRNO_AND_VALUE(ParseProcStatusKB(status, "VmRSS"));
+  EXPECT_GT(rss_mapped, rss + kMappingKB / 2);
+  EXPECT_GT(hwm, rss);
+}
+
+// A thread group leader that has exited while other threads run has no mm, so
+// its status has no Vm* lines.
+TEST(ProcPidStatusTest, ExitedLeaderOmitsVmLines) {
+  const auto rest = [] {
+    const std::string path = absl::StrCat("/proc/", getpid(), "/status");
+    ScopedThread reader([&path] {
+      // Poll until the leader is a zombie, then reopen status so the check does
+      // not observe an mm captured before the leader exited.
+      for (int i = 0; i < 1000; ++i) {
+        const PosixErrorOr<std::string> status = GetContents(path);
+        TEST_CHECK(status.ok());
+        if (absl::StrContains(status.ValueOrDie(), "State:\tZ")) {
+          const PosixErrorOr<std::string> fresh = GetContents(path);
+          TEST_CHECK(fresh.ok());
+          TEST_CHECK(absl::StrContains(fresh.ValueOrDie(), "State:\tZ"));
+          TEST_CHECK(!absl::StrContains(fresh.ValueOrDie(), "\nVm"));
+          _exit(0);
+        }
+        absl::SleepFor(absl::Milliseconds(10));
+      }
+      _exit(1);
+    });
+    syscall(SYS_exit, 0);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }
 
 // Parse an array of NUL-terminated char* arrays, returning a vector of
