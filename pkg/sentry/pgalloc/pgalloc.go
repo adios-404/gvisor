@@ -207,6 +207,12 @@ type MemoryFile struct {
 	// failed async page loading.
 	asyncPageLoad atomic.Pointer[asyncMemoryFileLoad]
 
+	// asyncLoadTempRefs tracks ranges on which AsyncPagesFileLoad currently
+	// holds a temporary reference.
+	//
+	// asyncLoadTempRefs is protected by mu.
+	asyncLoadTempRefs tempRefSet
+
 	// file is the backing file. The file pointer is immutable.
 	file *os.File
 
@@ -392,6 +398,11 @@ type MemoryFileOpts struct {
 	// If DisableMemoryAccounting is true, memory usage observed by the
 	// MemoryFile will not be reported in usage.MemoryAccounting.
 	DisableMemoryAccounting bool
+
+	// If DisableSeekData is true, MemoryFile.SaveTo will not use
+	// lseek(SEEK_DATA/SEEK_HOLE) to skip host holes, and will instead scan all
+	// possibly-committed pages directly.
+	DisableSeekData bool
 }
 
 // DelayedEvictionType is the type of MemoryFileOpts.DelayedEviction.
@@ -992,7 +1003,7 @@ func (f *MemoryFile) madviseChunkMapping(addr, len uintptr, huge bool) {
 			_, _, errno := unix.Syscall(unix.SYS_MADVISE, addr, len, unix.MADV_HUGEPAGE)
 			if errno != 0 {
 				// Log this failure but continue.
-				log.Warningf("madvise(%#x, %d, MADV_HUGEPAGE) failed: %s", addr, len, errno)
+				log.Warningf("PERF: madvise(%#x, %d, MADV_HUGEPAGE) failed: %s", addr, len, errno)
 			}
 		}
 	} else {
@@ -1027,9 +1038,9 @@ func tryPopulateMadv(b safemem.Block) bool {
 	if errno != 0 {
 		if errno == unix.EINVAL {
 			// EINVAL is expected if MADV_POPULATE_WRITE is not supported (Linux <5.14).
-			log.Infof("Disabling pgalloc.MemoryFile.AllocateAndFill pre-population: madvise failed: %s", errno)
+			log.Infof("PERF: Disabling pgalloc.MemoryFile.AllocateAndFill pre-population by MADV_POPULATE_WRITE: madvise failed: %s", errno)
 		} else {
-			log.Warningf("Disabling pgalloc.MemoryFile.AllocateAndFill pre-population: madvise failed: %s", errno)
+			log.Warningf("PERF: Disabling pgalloc.MemoryFile.AllocateAndFill pre-population by MADV_POPULATE_WRITE: madvise failed: %s", errno)
 		}
 		madvPopulateWriteDisabled.Store(1)
 		return false
@@ -1061,9 +1072,9 @@ func tryPopulateMlock(b safemem.Block) bool {
 		if errno == unix.ENOMEM || errno == unix.EPERM {
 			// These errors are expected from hitting non-zero RLIMIT_MEMLOCK, or
 			// hitting zero RLIMIT_MEMLOCK without CAP_IPC_LOCK, respectively.
-			log.Infof("Disabling pgalloc.MemoryFile.AllocateAndFill pre-population: mlock failed: %s", errno)
+			log.Infof("PERF: Disabling pgalloc.MemoryFile.AllocateAndFill pre-population by mlock: mlock failed: %s", errno)
 		} else {
-			log.Warningf("Disabling pgalloc.MemoryFile.AllocateAndFill pre-population: mlock failed: %s", errno)
+			log.Warningf("PERF: Disabling pgalloc.MemoryFile.AllocateAndFill pre-population by mlock: mlock failed: %s", errno)
 		}
 		mlockDisabled.Store(1)
 		return false
@@ -1197,7 +1208,7 @@ func zeroDiskBacked(fd int, off uint64, bs []byte) bool {
 
 func (f *MemoryFile) decommitOrManuallyZero(fr memmap.FileRange) {
 	if err := f.decommitFile(fr); err != nil {
-		log.Warningf("Failed to decommit %v: %v", fr, err)
+		log.Warningf("PERF: Failed to decommit %v: %v; zeroing manually", fr, err)
 		// Zero the pages manually. This won't reduce memory usage, but at
 		// least ensures that the pages will be zeroed when reallocated.
 		f.manuallyZero(fr)
@@ -1270,6 +1281,75 @@ func (f *MemoryFile) FirstSharedRange(fr memmap.FileRange) (memmap.FileRange, bo
 	return sr, sr.Length() != 0
 }
 
+// PSSShift is the number of fractional bits in the proportional size returned
+// by SharedBytes.
+const PSSShift = 12
+
+// SharedBytes returns the number of bytes in fr on which more than one
+// non-loader reference is held, and the sum over those pages of the page size
+// divided by the page's reference count, in units of 2^-PSSShift bytes.
+// Temporary references held by an in-progress AsyncPagesFileLoad are
+// discounted. As for HasUniqueRef, the result is racy unless the caller
+// prevents other goroutines from copying fr.
+//
+// Preconditions: At least one reference must be held on all pages in fr.
+func (f *MemoryFile) SharedBytes(fr memmap.FileRange) (shared, pss uint64) {
+	if fr.Length() == 0 {
+		return 0, 0
+	}
+	pageSize := uint64(hostarch.PageSize)
+	add := func(n, refs uint64) {
+		if refs > 1 {
+			shared += n
+			pss += n / pageSize * (pageSize << PSSShift / refs)
+		}
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+		unfree := &f.unfreeSmall
+		if chunk.huge {
+			unfree = &f.unfreeHuge
+		}
+		unfree.VisitFullRange(chunkFR, func(ufseg unfreeIterator) bool {
+			if refs := ufseg.ValuePtr().refs; refs > 1 {
+				segFR := ufseg.Range().Intersect(chunkFR)
+				if f.asyncLoadTempRefs.IsEmpty() {
+					add(segFR.Length(), refs)
+				} else {
+					cur := segFR.Start
+					for tseg := f.asyncLoadTempRefs.LowerBoundSegment(cur); tseg.Ok() && tseg.Start() < segFR.End; tseg = tseg.NextSegment() {
+						if tseg.Start() > cur {
+							add(tseg.Start()-cur, refs)
+							cur = tseg.Start()
+						}
+						tEnd := min(tseg.End(), segFR.End)
+						add(tEnd-cur, refs-1)
+						cur = tEnd
+					}
+					if cur < segFR.End {
+						add(segFR.End-cur, refs)
+					}
+				}
+			}
+			return true
+		})
+		return true
+	})
+	return shared, pss
+}
+
+// Preconditions: f.mu must be locked.
+func (f *MemoryFile) incAsyncLoadTempRefLocked(fr memmap.FileRange) {
+	f.incRefLocked(fr)
+	f.asyncLoadTempRefs.InsertRange(fr, tempRefInfo{})
+}
+
+func (f *MemoryFile) decAsyncLoadTempRef(fr memmap.FileRange) {
+	f.decRef(fr, true /* asyncLoadTempRef */)
+}
+
 // IncRef implements memmap.File.IncRef.
 func (f *MemoryFile) IncRef(fr memmap.FileRange, memCgID uint32) {
 	if !fr.WellFormed() || fr.Length() == 0 || !hostarch.IsPageAligned(fr.Start) || !hostarch.IsPageAligned(fr.End) {
@@ -1302,12 +1382,19 @@ func (f *MemoryFile) incRefLocked(fr memmap.FileRange) {
 
 // DecRef implements memmap.File.DecRef.
 func (f *MemoryFile) DecRef(fr memmap.FileRange) {
+	f.decRef(fr, false /* asyncLoadTempRef */)
+}
+
+func (f *MemoryFile) decRef(fr memmap.FileRange, asyncLoadTempRef bool) {
 	if !fr.WellFormed() || fr.Length() == 0 || !hostarch.IsPageAligned(fr.Start) || !hostarch.IsPageAligned(fr.End) {
 		panic(fmt.Sprintf("invalid range: %v", fr))
 	}
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if asyncLoadTempRef {
+		f.asyncLoadTempRefs.RemoveFullRange(fr)
+	}
 
 	haveWaste := false
 	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
@@ -2126,4 +2213,28 @@ func (evictableRangeSetFunctions) Merge(_ EvictableRange, _ evictableRangeSetVal
 
 func (evictableRangeSetFunctions) Split(_ EvictableRange, _ evictableRangeSetValue, _ uint64) (evictableRangeSetValue, evictableRangeSetValue) {
 	return evictableRangeSetValue{}, evictableRangeSetValue{}
+}
+
+// tempRefInfo is the value type of MemoryFile.asyncLoadTempRefs.
+type tempRefInfo struct{}
+
+type tempRefSetFunctions struct{}
+
+func (tempRefSetFunctions) MinKey() uint64 {
+	return 0
+}
+
+func (tempRefSetFunctions) MaxKey() uint64 {
+	return math.MaxUint64
+}
+
+func (tempRefSetFunctions) ClearValue(val *tempRefInfo) {
+}
+
+func (tempRefSetFunctions) Merge(_ memmap.FileRange, _ tempRefInfo, _ memmap.FileRange, _ tempRefInfo) (tempRefInfo, bool) {
+	return tempRefInfo{}, true
+}
+
+func (tempRefSetFunctions) Split(_ memmap.FileRange, _ tempRefInfo, _ uint64) (tempRefInfo, tempRefInfo) {
+	return tempRefInfo{}, tempRefInfo{}
 }
