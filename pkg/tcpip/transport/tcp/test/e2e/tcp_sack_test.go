@@ -1440,12 +1440,13 @@ func TestEifelFiniteApplicationFlight(t *testing.T) {
 	}
 }
 
-// TestEifelGenuineLossAfterSpuriousDetection finds a timeout spurious, and
-// then another packet is lost before recovery ends: in "timeout" a second
-// timeout resends it, and in "rack" RACK detects it from a SACK. The response
-// to that genuine loss must stand when recovery ends.
-func TestEifelGenuineLossAfterSpuriousDetection(t *testing.T) {
-	for _, scenario := range []string{"timeout", "rack"} {
+// TestEifelGenuineLossInSpuriousRecovery finds a timeout spurious while
+// another packet is lost: in "timeout" a second timeout resends it, in "rack"
+// RACK detects it from a SACK on the ACK that shows the timeout spurious, and
+// in "rack_before_eifel" RACK detects it from an earlier duplicate ACK. The
+// response to that genuine loss must stand when recovery ends.
+func TestEifelGenuineLossInSpuriousRecovery(t *testing.T) {
+	for _, scenario := range []string{"timeout", "rack", "rack_before_eifel"} {
 		t.Run(scenario, func(t *testing.T) {
 			clock := faketime.NewManualClock()
 			observed := make(chan tcp.TCPSenderState, 32)
@@ -1546,18 +1547,28 @@ func TestEifelGenuineLossAfterSpuriousDetection(t *testing.T) {
 			packet(2 * maxPayload)
 			packet(3 * maxPayload)
 			var sacked []header.SACKBlock
-			if scenario == "rack" {
-				// RACK probes the last packet before the timeout. The ACK
-				// below also SACKs the third packet, sent only once, so
-				// RACK marks the second packet lost.
+			if scenario != "timeout" {
+				// RACK probes the last packet before the timeout. The SACK
+				// below covers the third packet, sent only once, so RACK
+				// marks the second packet lost.
 				expire(3 * maxPayload)
 				sacked = []header.SACKBlock{{Start: c.IRS.Add(1 + 2*maxPayload), End: c.IRS.Add(1 + 3*maxPayload)}}
 			}
 			expire(0)
-			ack(maxPayload, original, sacked...)
 			stats := c.Stack().Stats().TCP
-			if got := stats.SpuriousRTORecovery.Value(); got != 1 {
-				t.Fatalf("spurious RTOs = %d, want 1", got)
+			spurious := stats.SpuriousRTORecovery
+			if scenario == "rack_before_eifel" {
+				// RACK enters recovery on a duplicate ACK, before any ACK
+				// shows the timeout spurious.
+				if s := ack(0, peer.RecentTS, sacked...); !s.FastRecovery.Active || s.SpuriousRecovery {
+					t.Fatalf("after the duplicate ACK: recovery = %t, spurious = %t, want true, false", s.FastRecovery.Active, s.SpuriousRecovery)
+				}
+				// The verdict comes during RACK's recovery.
+				spurious = stats.SpuriousRecovery
+			}
+			ack(maxPayload, original, sacked...)
+			if got := spurious.Value(); got != 1 {
+				t.Fatalf("spurious recoveries = %d, want 1", got)
 			}
 			var repair uint32
 			wantTimeouts := uint64(1)

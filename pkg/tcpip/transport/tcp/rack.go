@@ -509,6 +509,10 @@ func (rc *rackControl) recover(retransmitHead bool) {
 		// sets the congestion window to the threshold plus 3.
 		if snd.state != tcpip.RTORecovery {
 			snd.cc.HandleLossDetected()
+		} else {
+			// The timeout's reduction is the response to this loss,
+			// so Eifel must not undo it.
+			snd.pipePrev = 0
 		}
 		snd.enterRecovery()
 		// Unlike three duplicate ACKs, a RACK loss can be anywhere in the
