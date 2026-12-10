@@ -400,3 +400,24 @@ func TestParseInt32Vec(t *testing.T) {
 		})
 	}
 }
+
+type unknownPortRangeTestStack struct {
+	*inet.TestStack
+}
+
+func (*unknownPortRangeTestStack) PortRange() (uint16, uint16, error) {
+	return 0, 0, linuxerr.EACCES
+}
+
+func TestUnknownPortRangeRead(t *testing.T) {
+	ctx := contexttest.Context(t)
+	file := portRange{stack: &unknownPortRangeTestStack{TestStack: inet.NewTestStack()}}
+
+	var buf bytes.Buffer
+	if err := file.Generate(ctx, &buf); err != linuxerr.EACCES {
+		t.Errorf("Generate() = %v, want %v", err, linuxerr.EACCES)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("Generate() wrote %q, want nothing", buf.String())
+	}
+}

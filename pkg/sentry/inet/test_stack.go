@@ -238,9 +238,9 @@ func (s *TestStack) SetAllowExternalLoopbackTraffic(protocol tcpip.NetworkProtoc
 }
 
 // PortRange implements Stack.
-func (*TestStack) PortRange() (uint16, uint16) {
+func (*TestStack) PortRange() (uint16, uint16, error) {
 	// Use the default Linux values per net/ipv4/af_inet.c:inet_init_net().
-	return 32768, 60999
+	return 32768, 60999, nil
 }
 
 // SetPortRange implements Stack.

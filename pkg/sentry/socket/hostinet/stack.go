@@ -541,8 +541,8 @@ func (*Stack) SetAllowExternalLoopbackTraffic(tcpip.NetworkProtocolNumber, bool)
 }
 
 // PortRange implements inet.Stack.PortRange.
-func (s *Stack) PortRange() (uint16, uint16) {
-	return s.portRange[0], s.portRange[1]
+func (s *Stack) PortRange() (uint16, uint16, error) {
+	return s.portRange[0], s.portRange[1], nil
 }
 
 // SetPortRange implements inet.Stack.SetPortRange.

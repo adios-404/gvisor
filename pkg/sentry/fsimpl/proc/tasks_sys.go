@@ -807,8 +807,11 @@ var _ vfs.WritableDynamicBytesSource = (*portRange)(nil)
 
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (pr *portRange) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	start, end := pr.stack.PortRange()
-	_, err := fmt.Fprintf(buf, "%d %d\n", start, end)
+	start, end, err := pr.stack.PortRange()
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(buf, "%d %d\n", start, end)
 	return err
 }
 

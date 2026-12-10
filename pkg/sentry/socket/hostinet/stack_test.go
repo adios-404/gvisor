@@ -135,7 +135,10 @@ func TestResetConfigTransfersHostState(t *testing.T) {
 	}
 	ports := [2]uint16{40000, 40050}
 	restored.SetHostConfig(devFile, snmpFile, ports)
-	start, end := restored.PortRange()
+	start, end, err := restored.PortRange()
+	if err != nil {
+		t.Errorf("PortRange: %v", err)
+	}
 	if got, want := [2]uint16{start, end}, ports; got != want {
 		t.Errorf("PortRange: got %v, want %v", got, want)
 	}

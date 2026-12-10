@@ -33,9 +33,9 @@ import (
 // Stack is a struct that interacts with third-party network stack.
 // It implements inet.Stack and plugin.PluginStack.
 //
-// The Sentry cannot read or change the configuration of the third-party stack.
-// Methods that do so fail with EACCES if they can return an error, and return
-// zero values if they cannot. The stack reports no statistics.
+// The Sentry does not read or change the configuration of the third-party
+// stack. Methods that would do so fail with EACCES if they can return an error,
+// and return zero values if they cannot. The stack reports no statistics.
 type Stack struct {
 	notifier *Notifier
 }
@@ -217,11 +217,8 @@ func (*Stack) SetAllowExternalLoopbackTraffic(tcpip.NetworkProtocolNumber, bool)
 }
 
 // PortRange implements inet.Stack.PortRange.
-//
-// The Sentry does not know the ephemeral port range of the third-party stack,
-// so it reports 0, 0.
-func (*Stack) PortRange() (uint16, uint16) {
-	return 0, 0
+func (*Stack) PortRange() (uint16, uint16, error) {
+	return 0, 0, linuxerr.EACCES
 }
 
 // SetPortRange implements inet.Stack.SetPortRange.

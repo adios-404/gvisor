@@ -68,6 +68,10 @@ func TestConfigurationErrors(t *testing.T) {
 			return err
 		}},
 		{"SetAllowExternalLoopbackTraffic", func() error { return s.SetAllowExternalLoopbackTraffic(ipv4.ProtocolNumber, true) }},
+		{"PortRange", func() error {
+			_, _, err := s.PortRange()
+			return err
+		}},
 		{"SetPortRange", func() error { return s.SetPortRange(40000, 50000) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -122,9 +126,6 @@ func TestEmptyState(t *testing.T) {
 	}
 	if got := s.CleanupEndpoints(); len(got) != 0 {
 		t.Errorf("CleanupEndpoints() = %v, want no endpoints", got)
-	}
-	if start, end := s.PortRange(); start != 0 || end != 0 {
-		t.Errorf("PortRange() = %d, %d, want 0, 0", start, end)
 	}
 	if s.GetRemoveConf() {
 		t.Errorf("GetRemoveConf() = true, want false")

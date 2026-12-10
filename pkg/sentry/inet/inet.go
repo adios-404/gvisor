@@ -143,7 +143,7 @@ type Stack interface {
 
 	// PortRange returns the UDP and TCP inclusive range of ephemeral ports
 	// used in both IPv4 and IPv6.
-	PortRange() (uint16, uint16)
+	PortRange() (uint16, uint16, error)
 
 	// SetPortRange sets the UDP and TCP IPv4 and IPv6 ephemeral port range
 	// (inclusive).
