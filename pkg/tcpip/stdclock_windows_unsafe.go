@@ -18,6 +18,7 @@
 package tcpip
 
 import (
+	"math"
 	"syscall"
 	"time"
 	"unsafe"
@@ -52,6 +53,11 @@ func init() {
 	}
 	var freq int64
 	if r, _, _ := syscall.SyscallN(frequency.Addr(), uintptr(unsafe.Pointer(&freq))); r == 0 || freq <= 0 {
+		return
+	}
+	// qpcNow multiplies up to freq-1 ticks by time.Second, so a higher
+	// frequency could overflow its conversion.
+	if freq > math.MaxInt64/int64(time.Second) {
 		return
 	}
 	qpcCounter = counter.Addr()
