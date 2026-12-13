@@ -140,8 +140,8 @@ func (l *listenContext) cookieHash(id stack.TransportEndpointID, value uint32, n
 
 	// Initialize the block with the ports and value.
 	var payload [8]byte
-	binary.BigEndian.PutUint16(payload[0:], id.LocalPort)
-	binary.BigEndian.PutUint16(payload[2:], id.RemotePort)
+	binary.BigEndian.PutUint16(payload[0:], id.Local.Port())
+	binary.BigEndian.PutUint16(payload[2:], id.Remote.Port())
 	binary.BigEndian.PutUint32(payload[4:], value)
 
 	// Feed everything to the hasher.
@@ -153,8 +153,8 @@ func (l *listenContext) cookieHash(id stack.TransportEndpointID, value uint32, n
 	// It never returns an error.
 	l.hasher.Write(payload[:])
 	l.hasher.Write(l.nonce[nonceIndex][:])
-	l.hasher.Write(id.LocalAddress.AsSlice())
-	l.hasher.Write(id.RemoteAddress.AsSlice())
+	l.hasher.Write(id.Local.Addr().AsSlice())
+	l.hasher.Write(id.Remote.Addr().AsSlice())
 
 	// Finalize the calculation of the hash and return the first 4 bytes.
 	h := l.hasher.Sum(nil)
@@ -390,15 +390,11 @@ func (e *Endpoint) propagateInheritableOptionsLocked(n *Endpoint) {
 //
 // +checklocks:e.mu
 func (e *Endpoint) reserveTupleLocked() bool {
-	dest := tcpip.FullAddress{
-		Addr: e.TransportEndpointInfo.ID.RemoteAddress,
-		Port: e.TransportEndpointInfo.ID.RemotePort,
-	}
+	dest := e.TransportEndpointInfo.ID.Remote
 	portRes := ports.Reservation{
 		Networks:     e.effectiveNetProtos,
 		Transport:    ProtocolNumber,
-		Addr:         e.TransportEndpointInfo.ID.LocalAddress,
-		Port:         e.TransportEndpointInfo.ID.LocalPort,
+		Local:        e.TransportEndpointInfo.ID.Local,
 		Flags:        e.boundPortFlags,
 		BindToDevice: e.boundBindToDevice,
 		Dest:         dest,
@@ -410,6 +406,8 @@ func (e *Endpoint) reserveTupleLocked() bool {
 
 	e.isPortReserved = true
 	e.boundDest = dest
+	e.boundAddr = e.TransportEndpointInfo.ID.Local.Addr()
+	e.boundNetProtos = e.effectiveNetProtos
 	return true
 }
 
@@ -461,7 +459,7 @@ func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 	netProtos := []tcpip.NetworkProtocolNumber{s.pkt.NetworkProtocolNumber}
 	// If the local address is an IPv4 Address then also look for IPv6
 	// dual stack endpoints.
-	if s.id.LocalAddress.To4() != (tcpip.Address{}) {
+	if s.id.Local.Addr().Unmap().Is4() {
 		netProtos = []tcpip.NetworkProtocolNumber{header.IPv4ProtocolNumber, header.IPv6ProtocolNumber}
 	}
 	for _, netProto := range netProtos {
@@ -520,11 +518,14 @@ func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 			e.acceptMu.Lock()
 			defer e.acceptMu.Unlock()
 
-			// The capacity of the accepted queue would always be one greater than the
-			// listen backlog. But, the SYNRCVD connections count is always checked
-			// against the listen backlog value for Linux parity reason.
+			// The syscall layer adds one to the listen backlog for the accept queue.
+			// Use the listen backlog (capacity-1) as the pending handshake limit to
+			// match Linux.
 			// https://github.com/torvalds/linux/blob/7acac4b3196/include/net/inet_connection_sock.h#L280
-			if len(e.acceptQueue.pendingEndpoints) == e.acceptQueue.capacity-1 {
+			//
+			// Listen may shrink the capacity without removing pending handshakes,
+			// so use SYN cookies when the pending count is at or above the limit.
+			if len(e.acceptQueue.pendingEndpoints) >= e.acceptQueue.capacity-1 {
 				return true, nil
 			}
 
@@ -589,11 +590,10 @@ func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 			df:        e.pmtud == tcpip.PMTUDiscoveryWant || e.pmtud == tcpip.PMTUDiscoveryDo || e.pmtud == tcpip.PMTUDiscoveryProbe,
 			expOptVal: e.getExperimentOptionValue(route),
 		}
-		if err := e.sendSynTCP(route, fields, synOpts); err != nil {
-			return err
-		}
+		// Linux counts a SYN cookie when it is generated, even if output fails.
+		// https://github.com/torvalds/linux/blob/adc218676/include/net/tcp.h#L2308-L2316
 		e.stack.Stats().TCP.ListenOverflowSynCookieSent.Increment()
-		return nil
+		return e.sendSynTCP(route, fields, synOpts)
 
 	case s.flags.Contains(header.TCPFlagAck):
 		iss := s.ackNumber - 1

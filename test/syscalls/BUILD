@@ -6,6 +6,22 @@ package(
     licenses = ["notice"],
 )
 
+test_suite(
+    name = "save_restore",
+    tags = [
+        "manual",
+        "save_restore",
+    ],
+)
+
+test_suite(
+    name = "save_resume",
+    tags = [
+        "manual",
+        "save_resume",
+    ],
+)
+
 # Please keep syscall tests ordered alphabetically by name.
 
 syscall_test(
@@ -46,6 +62,8 @@ syscall_test(
 )
 
 syscall_test(
+    # ARCH_SET_GS permanently disables patching in the address space.
+    one_sandbox = False,
     test = "//test/syscalls/linux:arch_prctl_test",
 )
 
@@ -59,6 +77,10 @@ syscall_test(
     add_overlay = True,
     shard_count = more_shards,
     test = "//test/syscalls/linux:bind_test",
+)
+
+syscall_test(
+    test = "//test/syscalls/linux:bridge_test",
 )
 
 syscall_test(
@@ -146,8 +168,6 @@ syscall_test(
 syscall_test(
     add_host_connector = True,
     add_hostinet = True,
-    # TODO(b/318948806): lisafs.BoundSocketFD is leaked.
-    leak_check = False,
     one_sandbox = False,
     # Takes too long to run with S/R.
     save = False,
@@ -160,8 +180,6 @@ syscall_test(
 syscall_test(
     add_host_uds = True,
     add_hostinet = True,
-    # TODO(b/318948806): lisafs.BoundSocketFD is leaked.
-    leak_check = False,
     one_sandbox = False,
     # Takes too long to run with S/R.
     save = False,
@@ -172,6 +190,8 @@ syscall_test(
 )
 
 syscall_test(
+    # A failing case waits for the host to release the "idle" FIFO.
+    size = "large",
     add_host_fifo = True,
     one_sandbox = False,
     # Takes too long to run with S/R.
@@ -210,6 +230,7 @@ syscall_test(
 )
 
 syscall_test(
+    add_host_random = True,
     test = "//test/syscalls/linux:epoll_test",
 )
 
@@ -284,6 +305,10 @@ syscall_test(
 
 syscall_test(
     test = "//test/syscalls/linux:fpsig_nested_test",
+)
+
+syscall_test(
+    test = "//test/syscalls/linux:fpstate_stop_test",
 )
 
 syscall_test(
@@ -383,6 +408,16 @@ syscall_test(
 )
 
 syscall_test(
+    add_fusefs = True,
+    test = "//test/syscalls/linux:landlock_v1_fuse_test",
+)
+
+syscall_test(
+    add_overlay = True,
+    test = "//test/syscalls/linux:landlock_v1_selftests_test",
+)
+
+syscall_test(
     add_overlay = True,
     test = "//test/syscalls/linux:landlock_v2_test",
 )
@@ -428,6 +463,12 @@ syscall_test(
 )
 
 syscall_test(
+    test = "//test/syscalls/linux:memfd_test",
+)
+
+syscall_test(
+    # The test populates 512 MiB and keeps the mapping across restore.
+    size = "enormous",
     test = "//test/syscalls/linux:memory_accounting_test",
 )
 
@@ -484,7 +525,6 @@ syscall_test(
 
 syscall_test(
     add_overlay = True,
-    save = False,
     test = "//test/syscalls/linux:mount_fd_test",
 )
 
@@ -531,6 +571,12 @@ syscall_test(
 syscall_test(
     add_overlay = True,
     test = "//test/syscalls/linux:openat2_test",
+)
+
+syscall_test(
+    add_overlay = True,
+    container = True,
+    test = "//test/syscalls/linux:overlay_test",
 )
 
 syscall_test(
@@ -671,6 +717,8 @@ syscall_test(
 )
 
 syscall_test(
+    # Tracing disables syscall patching for the tracee's address space.
+    one_sandbox = False,
     test = "//test/syscalls/linux:ptrace_test",
 )
 
@@ -853,7 +901,33 @@ syscall_test(
 )
 
 syscall_test(
+    size = "large",
+    container = True,
+    # Takes too long to run with S/R.
+    save = False,
+    shard_count = more_shards,
+    test = "//test/syscalls/linux:socket_bind_to_device_distribution_test",
+)
+
+syscall_test(
+    container = True,
+    test = "//test/syscalls/linux:socket_bind_to_device_sequence_test",
+)
+
+syscall_test(
+    container = True,
+    test = "//test/syscalls/linux:socket_bind_to_device_test",
+)
+
+syscall_test(
     test = "//test/syscalls/linux:socket_capability_test",
+)
+
+syscall_test(
+    size = "large",
+    add_hostinet = True,
+    save = False,
+    test = "//test/syscalls/linux:socket_data_transfer_stress_test",
 )
 
 syscall_test(
@@ -1103,6 +1177,7 @@ syscall_test(
 syscall_test(
     size = "large",
     add_hostinet = True,
+    limit_ephemeral_ports = True,
     # Takes too long to run with S/R.
     save = False,
     shard_count = most_shards,
@@ -1154,9 +1229,6 @@ syscall_test(
 
 syscall_test(
     size = "medium",
-    # TODO(b/323000153): Test fails with S/R enabled during restore of abstract
-    # sockets. Fix this and then enable S/R.
-    save = False,
     test = "//test/syscalls/linux:socket_unix_unbound_abstract_test",
 )
 
@@ -1227,6 +1299,10 @@ syscall_test(
     add_fusefs = True,
     add_overlay = True,
     test = "//test/syscalls/linux:sync_file_range_test",
+)
+
+syscall_test(
+    test = "//test/syscalls/linux:sysfs_cpu_topology_test",
 )
 
 syscall_test(
@@ -1335,6 +1411,22 @@ syscall_test(
     test = "//test/syscalls/linux:vdso_test",
 )
 
+# Run on a host with an assigned, viable VFIO group. For example, pass
+# --test_env=TEST_VFIO_GROUP=/dev/vfio/6 and --test_env=TEST_VFIO_DEVICE=0000:01:00.0.
+syscall_test(
+    # Exercise the device gofer's RPC lookup and open.
+    add_directfs = False,
+    args = ["--add-host-vfio"],
+    save = False,
+    # The native and gVisor variants open the same exclusive device group.
+    tags = [
+        "exclusive-if-local",
+        "local",
+        "manual",
+    ],
+    test = "//test/syscalls/linux:vfio_pci_device_test",
+)
+
 syscall_test(
     test = "//test/syscalls/linux:vsyscall_test",
 )
@@ -1369,6 +1461,8 @@ syscall_test(
 )
 
 syscall_test(
+    # Ptrace needs tracer threads in addition to the 1,000 guest threads.
+    size = "large",
     # Per-syscall tracing dominates the million deliberately invalid close calls.
     # Keep debug logs without formatting a trace for every call.
     args = ["--strace=false"],

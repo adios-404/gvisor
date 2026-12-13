@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"net/netip"
 	"sync/atomic"
 	"time"
 
@@ -329,7 +330,7 @@ type TransportEndpointInfo struct {
 	// reject attempts to send data or connect via a different NIC or
 	// address
 	BindNICID tcpip.NICID
-	BindAddr  tcpip.Address
+	BindAddr  netip.Addr
 	// RegisterNICID is the default NICID registered as a side-effect of
 	// connect or datagram write.
 	RegisterNICID tcpip.NICID
@@ -349,14 +350,14 @@ func (t *TransportEndpointInfo) AddrNetProtoLocked(addr tcpip.FullAddress, v6onl
 	case header.IPv6AddressSizeBits:
 		if header.IsV4MappedAddress(addr.Addr) {
 			netProto = header.IPv4ProtocolNumber
-			addr.Addr = tcpip.AddrFrom4Slice(addr.Addr.AsSlice()[header.IPv6AddressSize-header.IPv4AddressSize:])
+			addr.Addr = addr.Addr.Unmap()
 			if addr.Addr == header.IPv4Any {
-				addr.Addr = tcpip.Address{}
+				addr.Addr = netip.Addr{}
 			}
 		}
 	}
 
-	switch t.ID.LocalAddress.BitLen() {
+	switch t.ID.Local.Addr().BitLen() {
 	case header.IPv4AddressSizeBits:
 		if addr.Addr.BitLen() == header.IPv6AddressSizeBits {
 			return tcpip.FullAddress{}, 0, &tcpip.ErrInvalidEndpointState{}
@@ -367,11 +368,11 @@ func (t *TransportEndpointInfo) AddrNetProtoLocked(addr tcpip.FullAddress, v6onl
 		}
 	}
 
-	if !bind && addr.Addr.Unspecified() {
+	if !bind && (!addr.Addr.IsValid() || addr.Addr.IsUnspecified()) {
 		// If the destination address isn't set, Linux sets it to the
 		// source address. If a source address isn't set either, it
 		// sets both to the loopback address.
-		if t.ID.LocalAddress.Unspecified() {
+		if !t.ID.Local.Addr().IsValid() || t.ID.Local.Addr().IsUnspecified() {
 			switch netProto {
 			case header.IPv4ProtocolNumber:
 				addr.Addr = header.IPv4Loopback
@@ -379,7 +380,7 @@ func (t *TransportEndpointInfo) AddrNetProtoLocked(addr tcpip.FullAddress, v6onl
 				addr.Addr = header.IPv6Loopback
 			}
 		} else {
-			addr.Addr = t.ID.LocalAddress
+			addr.Addr = t.ID.Local.Addr()
 		}
 	}
 
@@ -659,6 +660,14 @@ func (s *Stack) NICForwarding(id tcpip.NICID, protocol tcpip.NetworkProtocolNumb
 	}
 
 	return nic.forwarding(protocol)
+}
+
+// ForwardingDefault returns whether newly added NICs forward protocol.
+func (s *Stack) ForwardingDefault(protocol tcpip.NetworkProtocolNumber) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, enabled := s.defaultForwardingEnabled[protocol]
+	return enabled
 }
 
 // SetForwardingDefaultAndAllNICs sets packet forwarding for all NICs for the
@@ -952,10 +961,11 @@ func (s *Stack) AddRoute(route tcpip.Route) {
 
 // +checklocks:s.routeMu
 func (s *Stack) addRouteLocked(route *tcpip.Route) {
-	routePrefix := route.Destination.Prefix()
+	route.Destination = route.Destination.Masked()
+	routePrefix := route.Destination.Bits()
 	n := s.routeTable.Front()
 	for ; n != nil; n = n.Next() {
-		if n.Destination.Prefix() < routePrefix {
+		if n.Destination.Bits() < routePrefix {
 			s.routeTable.InsertBefore(n, route)
 			return
 		}
@@ -1054,6 +1064,10 @@ type NICOptions struct {
 	// LinkEndpoint.
 	Disabled bool
 
+	// Multicast specifies whether the interface reports multicast support.
+	// It does not control reception of multicast packets.
+	Multicast bool
+
 	// Context specifies user-defined data that will be returned in stack.NICInfo
 	// for the NIC. Clients of this library can use it to add metadata that
 	// should be tracked alongside a NIC, to avoid having to keep a
@@ -1070,6 +1084,11 @@ type NICOptions struct {
 	// EnableExperimentIPOption specifies whether the NIC is responsible for
 	// passing the experiment IP option.
 	EnableExperimentIPOption bool
+
+	// AllowExternalIPv4LoopbackTraffic indicates whether IPv4 loopback packets
+	// (source or destination in 127.0.0.0/8) should be accepted from external
+	// networks on this NIC.
+	AllowExternalIPv4LoopbackTraffic bool
 
 	// Kind specifies the link kind of the NIC (e.g. "veth", "bridge").
 	Kind string
@@ -1178,6 +1197,9 @@ func (s *Stack) GetLinkEndpointByName(name string) LinkEndpoint {
 
 // EnableNIC enables the given NIC so that the link-layer endpoint can start
 // delivering packets to it.
+//
+// EnableNIC also brings the NIC administratively up. While external networking
+// is paused, a non-loopback NIC stays disabled until EnableAllNonLoopbackNICs.
 func (s *Stack) EnableNIC(id tcpip.NICID) tcpip.Error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -1187,10 +1209,13 @@ func (s *Stack) EnableNIC(id tcpip.NICID) tcpip.Error {
 		return &tcpip.ErrUnknownNICID{}
 	}
 
-	return nic.enable()
+	return nic.setAdminState(true /* up */, s.externalNetworkingDisabled && !nic.IsLoopback())
 }
 
 // DisableNIC disables the given NIC.
+//
+// DisableNIC also brings the NIC administratively down, so
+// EnableAllNonLoopbackNICs leaves it disabled.
 func (s *Stack) DisableNIC(id tcpip.NICID) tcpip.Error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -1200,8 +1225,7 @@ func (s *Stack) DisableNIC(id tcpip.NICID) tcpip.Error {
 		return &tcpip.ErrUnknownNICID{}
 	}
 
-	nic.disable()
-	return nil
+	return nic.setAdminState(false /* up */, false /* paused */)
 }
 
 // CheckNIC checks if a NIC is usable.
@@ -1243,6 +1267,15 @@ func (s *Stack) removeNICLocked(id tcpip.NICID, closeLinkEndpoint bool) (func(),
 		b := nic.Primary.NetworkLinkEndpoint.(CoordinatorNIC)
 		if err := b.DelNIC(nic); err != nil {
 			return nil, err
+		}
+	}
+	// s.mu protects Primary, so unlink the ports of a removed coordinator here
+	// rather than when its link endpoint is detached.
+	if _, ok := nic.NetworkLinkEndpoint.(CoordinatorNIC); ok {
+		for _, port := range s.nics {
+			if port.Primary == nic {
+				port.Primary = nil
+			}
 		}
 	}
 
@@ -1313,6 +1346,9 @@ func (s *Stack) SetNICAddress(id tcpip.NICID, addr tcpip.LinkAddress) tcpip.Erro
 		return &tcpip.ErrUnknownNICID{}
 	}
 	nic.NetworkLinkEndpoint.SetLinkAddress(addr)
+	if nic.Primary != nil {
+		nic.Primary.NetworkLinkEndpoint.(CoordinatorNIC).NICAddressChanged(nic)
+	}
 	return nil
 }
 
@@ -1325,7 +1361,7 @@ func (s *Stack) SetNICName(id tcpip.NICID, name string) tcpip.Error {
 	if !ok {
 		return &tcpip.ErrUnknownNICID{}
 	}
-	nic.name = name
+	nic.setName(name)
 	return nil
 }
 
@@ -1410,13 +1446,14 @@ func forwardingValue(forwardingFn forwardingFn, proto tcpip.NetworkProtocolNumbe
 	return false, false
 }
 
-// precondition: s.mu is held.
+// +checklocksread:s.mu
 func (s *Stack) nicInfo(nic *nic, id tcpip.NICID) *NICInfo {
 	flags := NICStateFlags{
-		Up:          true, // Netstack interfaces are always up.
+		Up:          !nic.adminDown.Load(),
 		Running:     nic.Enabled(),
 		Promiscuous: nic.Promiscuous(),
 		Loopback:    nic.IsLoopback(),
+		Multicast:   nic.multicast,
 	}
 
 	netStats := make(map[tcpip.NetworkProtocolNumber]NetworkEndpointStats)
@@ -1425,7 +1462,7 @@ func (s *Stack) nicInfo(nic *nic, id tcpip.NICID) *NICInfo {
 	}
 
 	info := NICInfo{
-		Name:                nic.name,
+		Name:                nic.Name(),
 		LinkAddress:         nic.NetworkLinkEndpoint.LinkAddress(),
 		ProtocolAddresses:   nic.primaryAddresses(),
 		Flags:               flags,
@@ -1493,6 +1530,9 @@ type NICStateFlags struct {
 
 	// Loopback indicates whether the interface is a loopback.
 	Loopback bool
+
+	// Multicast indicates whether the interface reports multicast support.
+	Multicast bool
 }
 
 // AddProtocolAddress adds an address to the specified NIC, possibly with extra
@@ -1511,7 +1551,7 @@ func (s *Stack) AddProtocolAddress(id tcpip.NICID, protocolAddress tcpip.Protoco
 
 // RemoveAddress removes an existing network-layer address from the specified
 // NIC.
-func (s *Stack) RemoveAddress(id tcpip.NICID, addr tcpip.Address) tcpip.Error {
+func (s *Stack) RemoveAddress(id tcpip.NICID, addr netip.Addr) tcpip.Error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -1524,7 +1564,7 @@ func (s *Stack) RemoveAddress(id tcpip.NICID, addr tcpip.Address) tcpip.Error {
 
 // SetAddressLifetimes sets informational preferred and valid lifetimes, and
 // whether the address should be preferred or deprecated.
-func (s *Stack) SetAddressLifetimes(id tcpip.NICID, addr tcpip.Address, lifetimes AddressLifetimes) tcpip.Error {
+func (s *Stack) SetAddressLifetimes(id tcpip.NICID, addr netip.Addr, lifetimes AddressLifetimes) tcpip.Error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -1548,24 +1588,36 @@ func (s *Stack) AllAddresses() map[tcpip.NICID][]tcpip.ProtocolAddress {
 	return nics
 }
 
+// AllAddressInfo returns a map of NICIDs to their protocol address information.
+func (s *Stack) AllAddressInfo() map[tcpip.NICID][]ProtocolAddressInfo {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	nics := make(map[tcpip.NICID][]ProtocolAddressInfo)
+	for id, nic := range s.nics {
+		nics[id] = nic.allAddressInfo()
+	}
+	return nics
+}
+
 // GetMainNICAddress returns the first non-deprecated primary address and prefix
 // for the given NIC and protocol. If no non-deprecated primary addresses exist,
 // a deprecated address will be returned. If no deprecated addresses exist, the
 // zero value will be returned.
-func (s *Stack) GetMainNICAddress(id tcpip.NICID, protocol tcpip.NetworkProtocolNumber) (tcpip.AddressWithPrefix, tcpip.Error) {
+func (s *Stack) GetMainNICAddress(id tcpip.NICID, protocol tcpip.NetworkProtocolNumber) (netip.Prefix, tcpip.Error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	nic, ok := s.nics[id]
 	if !ok {
-		return tcpip.AddressWithPrefix{}, &tcpip.ErrUnknownNICID{}
+		return netip.Prefix{}, &tcpip.ErrUnknownNICID{}
 	}
 
 	return nic.PrimaryAddress(protocol)
 }
 
-func (s *Stack) getAddressEP(nic *nic, localAddr, remoteAddr, srcHint tcpip.Address, netProto tcpip.NetworkProtocolNumber) AssignableAddressEndpoint {
-	if localAddr.BitLen() == 0 {
+func (s *Stack) getAddressEP(nic *nic, localAddr, remoteAddr, srcHint netip.Addr, netProto tcpip.NetworkProtocolNumber) AssignableAddressEndpoint {
+	if !localAddr.IsValid() {
 		return nic.primaryEndpoint(netProto, remoteAddr, srcHint)
 	}
 	return nic.findEndpoint(netProto, localAddr, CanBePrimaryEndpoint)
@@ -1575,7 +1627,7 @@ func (s *Stack) getAddressEP(nic *nic, localAddr, remoteAddr, srcHint tcpip.Addr
 // packets.
 //
 // Returns nil if validation fails.
-func (s *Stack) NewRouteForMulticast(nicID tcpip.NICID, remoteAddr tcpip.Address, netProto tcpip.NetworkProtocolNumber) *Route {
+func (s *Stack) NewRouteForMulticast(nicID tcpip.NICID, remoteAddr netip.Addr, netProto tcpip.NetworkProtocolNumber) *Route {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -1584,8 +1636,8 @@ func (s *Stack) NewRouteForMulticast(nicID tcpip.NICID, remoteAddr tcpip.Address
 		return nil
 	}
 
-	if addressEndpoint := s.getAddressEP(nic, tcpip.Address{} /* localAddr */, remoteAddr, tcpip.Address{} /* srcHint */, netProto); addressEndpoint != nil {
-		return constructAndValidateRoute(netProto, addressEndpoint, nic, nic, tcpip.Address{} /* gateway */, tcpip.Address{} /* localAddr */, remoteAddr, s.handleLocal, false /* multicastLoop */, 0 /* mtu */)
+	if addressEndpoint := s.getAddressEP(nic, netip.Addr{} /* localAddr */, remoteAddr, netip.Addr{} /* srcHint */, netProto); addressEndpoint != nil {
+		return constructAndValidateRoute(netProto, addressEndpoint, nic, nic, netip.Addr{} /* gateway */, netip.Addr{} /* localAddr */, remoteAddr, s.handleLocal, false /* multicastLoop */, 0 /* mtu */)
 	}
 	return nil
 }
@@ -1594,7 +1646,7 @@ func (s *Stack) NewRouteForMulticast(nicID tcpip.NICID, remoteAddr tcpip.Address
 // from the specified NIC.
 //
 // +checklocksread:s.mu
-func (s *Stack) findLocalRouteFromNICRLocked(localAddressNIC *nic, localAddr, remoteAddr tcpip.Address, netProto tcpip.NetworkProtocolNumber) *Route {
+func (s *Stack) findLocalRouteFromNICRLocked(localAddressNIC *nic, localAddr, remoteAddr netip.Addr, netProto tcpip.NetworkProtocolNumber) *Route {
 	localAddressEndpoint := localAddressNIC.getAddressOrCreateTempInner(netProto, localAddr, false /* createTemp */, NeverPrimaryEndpoint)
 	if localAddressEndpoint == nil {
 		return nil
@@ -1641,7 +1693,7 @@ func (s *Stack) findLocalRouteFromNICRLocked(localAddressNIC *nic, localAddr, re
 	return r
 }
 
-func (s *Stack) loopbackLocalRoute(localAddressNIC *nic, localAddr, remoteAddr tcpip.Address, netProto tcpip.NetworkProtocolNumber) *Route {
+func (s *Stack) loopbackLocalRoute(localAddressNIC *nic, localAddr, remoteAddr netip.Addr, netProto tcpip.NetworkProtocolNumber) *Route {
 	localAddressEndpoint := localAddressNIC.getAddressOrCreateTempInner(netProto, localAddr, true /* createTemp */, NeverPrimaryEndpoint)
 	if localAddressEndpoint == nil {
 		return nil
@@ -1670,8 +1722,8 @@ func (s *Stack) loopbackLocalRoute(localAddressNIC *nic, localAddr, remoteAddr t
 // is, a local route is a route where packets never have to leave the stack.
 //
 // +checklocksread:s.mu
-func (s *Stack) findLocalRouteRLocked(localAddressNICID tcpip.NICID, localAddr, remoteAddr tcpip.Address, netProto tcpip.NetworkProtocolNumber) *Route {
-	if localAddr.BitLen() == 0 {
+func (s *Stack) findLocalRouteRLocked(localAddressNICID tcpip.NICID, localAddr, remoteAddr netip.Addr, netProto tcpip.NetworkProtocolNumber) *Route {
+	if !localAddr.IsValid() {
 		localAddr = remoteAddr
 	}
 
@@ -1735,7 +1787,7 @@ func isNICForwarding(nic *nic, proto tcpip.NetworkProtocolNumber) bool {
 // endpoint.
 //
 // +checklocksread:s.mu
-func (s *Stack) findRouteWithLocalAddrFromAnyInterfaceRLocked(outgoingNIC *nic, localAddr, remoteAddr, srcHint, gateway tcpip.Address, netProto tcpip.NetworkProtocolNumber, multicastLoop bool, mtu uint32) *Route {
+func (s *Stack) findRouteWithLocalAddrFromAnyInterfaceRLocked(outgoingNIC *nic, localAddr, remoteAddr, srcHint, gateway netip.Addr, netProto tcpip.NetworkProtocolNumber, multicastLoop bool, mtu uint32) *Route {
 	for _, aNIC := range s.nics {
 		addressEndpoint := s.getAddressEP(aNIC, localAddr, remoteAddr, srcHint, netProto)
 		if addressEndpoint == nil {
@@ -1760,7 +1812,7 @@ func (s *Stack) findRouteWithLocalAddrFromAnyInterfaceRLocked(outgoingNIC *nic, 
 // If no local address is provided, the stack will select a local address. If no
 // remote address is provided, the stack will use a remote address equal to the
 // local address.
-func (s *Stack) FindRoute(id tcpip.NICID, localAddr, remoteAddr tcpip.Address, netProto tcpip.NetworkProtocolNumber, multicastLoop bool) (*Route, tcpip.Error) {
+func (s *Stack) FindRoute(id tcpip.NICID, localAddr, remoteAddr netip.Addr, netProto tcpip.NetworkProtocolNumber, multicastLoop bool) (*Route, tcpip.Error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -1785,10 +1837,10 @@ func (s *Stack) FindRoute(id tcpip.NICID, localAddr, remoteAddr tcpip.Address, n
 	// through the interface if the interface is valid and enabled.
 	if id != 0 && !needRoute {
 		if nic, ok := s.nics[id]; ok && nic.Enabled() {
-			if addressEndpoint := s.getAddressEP(nic, localAddr, remoteAddr, tcpip.Address{} /* srcHint */, netProto); addressEndpoint != nil {
+			if addressEndpoint := s.getAddressEP(nic, localAddr, remoteAddr, netip.Addr{} /* srcHint */, netProto); addressEndpoint != nil {
 				return makeRoute(
 					netProto,
-					tcpip.Address{}, /* gateway */
+					netip.Addr{}, /* gateway */
 					localAddr,
 					remoteAddr,
 					nic, /* outgoingNIC */
@@ -1816,7 +1868,7 @@ func (s *Stack) FindRoute(id tcpip.NICID, localAddr, remoteAddr tcpip.Address, n
 		defer s.routeMu.RUnlock()
 
 		for route := s.routeTable.Front(); route != nil; route = route.Next() {
-			if remoteAddr.BitLen() != 0 && !route.Destination.Contains(remoteAddr) {
+			if remoteAddr.IsValid() && !route.Destination.Contains(remoteAddr) {
 				continue
 			}
 
@@ -1827,7 +1879,7 @@ func (s *Stack) FindRoute(id tcpip.NICID, localAddr, remoteAddr tcpip.Address, n
 
 			if id == 0 || id == route.NIC {
 				if addressEndpoint := s.getAddressEP(nic, localAddr, remoteAddr, route.SourceHint, netProto); addressEndpoint != nil {
-					var gateway tcpip.Address
+					var gateway netip.Addr
 					if needRoute {
 						gateway = route.Gateway
 					}
@@ -1851,7 +1903,7 @@ func (s *Stack) FindRoute(id tcpip.NICID, localAddr, remoteAddr tcpip.Address, n
 			// NIC and local address are unspecified), we do not keep iterating, as
 			// there is no reason to prefer routes that let us use a local address
 			// when routing forwarded (as opposed to locally-generated) traffic.
-			locallyGenerated := (id != 0 || localAddr != tcpip.Address{})
+			locallyGenerated := (id != 0 || localAddr != netip.Addr{})
 			if onlyGlobalAddresses && chosenRoute.Equal(tcpip.Route{}) && isNICForwarding(nic, netProto) {
 				if locallyGenerated {
 					chosenRoute = *route
@@ -1878,7 +1930,7 @@ func (s *Stack) FindRoute(id tcpip.NICID, localAddr, remoteAddr tcpip.Address, n
 			panic(fmt.Sprintf("chosen route must have a valid NIC with ID = %d", chosenRoute.NIC))
 		}
 
-		var gateway tcpip.Address
+		var gateway netip.Addr
 		if needRoute {
 			gateway = chosenRoute.Gateway
 		}
@@ -1923,7 +1975,7 @@ func (s *Stack) CheckNetworkProtocol(protocol tcpip.NetworkProtocolNumber) bool 
 
 // CheckDuplicateAddress performs duplicate address detection for the address on
 // the specified interface.
-func (s *Stack) CheckDuplicateAddress(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr tcpip.Address, h DADCompletionHandler) (DADCheckAddressDisposition, tcpip.Error) {
+func (s *Stack) CheckDuplicateAddress(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr netip.Addr, h DADCompletionHandler) (DADCheckAddressDisposition, tcpip.Error) {
 	s.mu.RLock()
 	nic, ok := s.nics[nicID]
 	s.mu.RUnlock()
@@ -1938,7 +1990,7 @@ func (s *Stack) CheckDuplicateAddress(nicID tcpip.NICID, protocol tcpip.NetworkP
 // CheckLocalAddress determines if the given local address exists, and if it
 // does, returns the id of the NIC it's bound to. Returns 0 if the address
 // does not exist.
-func (s *Stack) CheckLocalAddress(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr tcpip.Address) tcpip.NICID {
+func (s *Stack) CheckLocalAddress(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr netip.Addr) tcpip.NICID {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -1960,14 +2012,26 @@ func (s *Stack) CheckLocalAddress(nicID tcpip.NICID, protocol tcpip.NetworkProto
 		return 0
 	}
 
-	// Go through all the NICs.
+	// Go through all the NICs. Prefer a NIC that owns the address over one with
+	// a temporary copy of it, e.g. loopback while routing local traffic.
+	var fallback tcpip.NICID
 	for _, nic := range s.nics {
-		if nic.CheckLocalAddress(protocol, addr) {
+		if nic.Spoofing() {
 			return nic.id
+		}
+		kind, ok := nic.localAddressKind(protocol, addr)
+		if !ok {
+			continue
+		}
+		if kind == Permanent {
+			return nic.id
+		}
+		if fallback == 0 {
+			fallback = nic.id
 		}
 	}
 
-	return 0
+	return fallback
 }
 
 // SetPromiscuousMode enables or disables promiscuous mode in the given NIC.
@@ -2023,7 +2087,7 @@ type LinkResolutionResult struct {
 // If specified, the local address must be an address local to the interface
 // the neighbor cache belongs to. The local address is the source address of
 // a packet prompting NUD/link address resolution.
-func (s *Stack) GetLinkAddress(nicID tcpip.NICID, addr, localAddr tcpip.Address, protocol tcpip.NetworkProtocolNumber, onResolve func(LinkResolutionResult)) tcpip.Error {
+func (s *Stack) GetLinkAddress(nicID tcpip.NICID, addr, localAddr netip.Addr, protocol tcpip.NetworkProtocolNumber, onResolve func(LinkResolutionResult)) tcpip.Error {
 	s.mu.RLock()
 	nic, ok := s.nics[nicID]
 	s.mu.RUnlock()
@@ -2048,7 +2112,7 @@ func (s *Stack) Neighbors(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumbe
 }
 
 // AddStaticNeighbor statically associates an IP address to a MAC address.
-func (s *Stack) AddStaticNeighbor(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr tcpip.Address, linkAddr tcpip.LinkAddress) tcpip.Error {
+func (s *Stack) AddStaticNeighbor(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr netip.Addr, linkAddr tcpip.LinkAddress) tcpip.Error {
 	s.mu.RLock()
 	nic, ok := s.nics[nicID]
 	s.mu.RUnlock()
@@ -2063,7 +2127,7 @@ func (s *Stack) AddStaticNeighbor(nicID tcpip.NICID, protocol tcpip.NetworkProto
 // RemoveNeighbor removes an IP to MAC address association previously created
 // either automatically or by AddStaticNeighbor. Returns ErrBadAddress if there
 // is no association with the provided address.
-func (s *Stack) RemoveNeighbor(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr tcpip.Address) tcpip.Error {
+func (s *Stack) RemoveNeighbor(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr netip.Addr) tcpip.Error {
 	s.mu.RLock()
 	nic, ok := s.nics[nicID]
 	s.mu.RUnlock()
@@ -2239,10 +2303,8 @@ func (s *Stack) Wait() {
 	for id, n := range s.nics {
 		// Remove NIC to ensure that qDisc goroutines are correctly
 		// terminated on stack teardown.
-		act, _ := s.removeNICLocked(id, true /* closeLinkEndpoint */)
-		n.NetworkLinkEndpoint.Wait()
-		if act != nil {
-			deferActs = append(deferActs, act)
+		if act, _ := s.removeNICLocked(id, true /* closeLinkEndpoint */); act != nil {
+			deferActs = append(deferActs, act, n.NetworkLinkEndpoint.Wait)
 		}
 	}
 	s.mu.Unlock()
@@ -2533,7 +2595,7 @@ func (s *Stack) TransportProtocolInstance(num tcpip.TransportProtocolNumber) Tra
 }
 
 // JoinGroup joins the given multicast group on the given NIC.
-func (s *Stack) JoinGroup(protocol tcpip.NetworkProtocolNumber, nicID tcpip.NICID, multicastAddr tcpip.Address) tcpip.Error {
+func (s *Stack) JoinGroup(protocol tcpip.NetworkProtocolNumber, nicID tcpip.NICID, multicastAddr netip.Addr) tcpip.Error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -2544,7 +2606,7 @@ func (s *Stack) JoinGroup(protocol tcpip.NetworkProtocolNumber, nicID tcpip.NICI
 }
 
 // LeaveGroup leaves the given multicast group on the given NIC.
-func (s *Stack) LeaveGroup(protocol tcpip.NetworkProtocolNumber, nicID tcpip.NICID, multicastAddr tcpip.Address) tcpip.Error {
+func (s *Stack) LeaveGroup(protocol tcpip.NetworkProtocolNumber, nicID tcpip.NICID, multicastAddr netip.Addr) tcpip.Error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -2556,7 +2618,7 @@ func (s *Stack) LeaveGroup(protocol tcpip.NetworkProtocolNumber, nicID tcpip.NIC
 
 // IsInGroup returns true if the NIC with ID nicID has joined the multicast
 // group multicastAddr.
-func (s *Stack) IsInGroup(nicID tcpip.NICID, multicastAddr tcpip.Address) (bool, tcpip.Error) {
+func (s *Stack) IsInGroup(nicID tcpip.NICID, multicastAddr netip.Addr) (bool, tcpip.Error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -2764,7 +2826,7 @@ func (s *Stack) networkProtocolNumbers() []tcpip.NetworkProtocolNumber {
 	return protos
 }
 
-func isSubnetBroadcastOnNIC(nic *nic, protocol tcpip.NetworkProtocolNumber, addr tcpip.Address) bool {
+func isSubnetBroadcastOnNIC(nic *nic, protocol tcpip.NetworkProtocolNumber, addr netip.Addr) bool {
 	addressEndpoint := nic.getAddressOrCreateTempInner(protocol, addr, false /* createTemp */, NeverPrimaryEndpoint)
 	if addressEndpoint == nil {
 		return false
@@ -2772,7 +2834,7 @@ func isSubnetBroadcastOnNIC(nic *nic, protocol tcpip.NetworkProtocolNumber, addr
 
 	subnet := addressEndpoint.Subnet()
 	addressEndpoint.DecRef()
-	return subnet.IsBroadcast(addr)
+	return header.IsIPv4SubnetBroadcast(subnet, addr)
 }
 
 // IsSubnetBroadcast returns true if the provided address is a subnet-local
@@ -2782,7 +2844,11 @@ func isSubnetBroadcastOnNIC(nic *nic, protocol tcpip.NetworkProtocolNumber, addr
 // not support addressing.
 //
 // If the NIC is not specified, the stack will check all NICs.
-func (s *Stack) IsSubnetBroadcast(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr tcpip.Address) bool {
+func (s *Stack) IsSubnetBroadcast(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr netip.Addr) bool {
+	if !addr.Is4() {
+		return false
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -2825,10 +2891,11 @@ func (s *Stack) SetNICStack(id tcpip.NICID, peer *Stack) (tcpip.NICID, tcpip.Err
 
 	linkEp := nic.NetworkLinkEndpoint.(LinkEndpoint)
 	opts := NICOptions{
-		Name:   nic.Name(),
-		Kind:   nic.kind,
-		MinMTU: nic.minMTU,
-		MaxMTU: nic.maxMTU,
+		Name:      nic.Name(),
+		Kind:      nic.kind,
+		Multicast: nic.multicast,
+		MinMTU:    nic.minMTU,
+		MaxMTU:    nic.maxMTU,
 	}
 
 	deferAct, err := s.removeNICLocked(id, false /* closeLinkEndpoint */)
@@ -2887,6 +2954,8 @@ func (s *Stack) SetAllowLiveTCPMigration(allow bool) {
 }
 
 // DisableAllNonLoopbackNICs disables all non-loopback NICs in the stack.
+//
+// It leaves the administrative state of each NIC unchanged.
 func (s *Stack) DisableAllNonLoopbackNICs() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2898,13 +2967,14 @@ func (s *Stack) DisableAllNonLoopbackNICs() {
 	}
 }
 
-// EnableAllNonLoopbackNICs enables all non-loopback NICs in the stack.
+// EnableAllNonLoopbackNICs enables all non-loopback NICs in the stack that are
+// administratively up.
 func (s *Stack) EnableAllNonLoopbackNICs() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.externalNetworkingDisabled = false
 	for _, nic := range s.nics {
-		if !nic.IsLoopback() {
+		if !nic.IsLoopback() && !nic.adminDown.Load() {
 			nic.enable()
 		}
 	}

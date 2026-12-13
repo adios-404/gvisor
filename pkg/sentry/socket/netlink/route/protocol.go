@@ -247,10 +247,10 @@ func writeLinkInfo(m *nlmsg.Message, idx int32, i inet.Interface) {
 	m.PutAttrString(linux.IFLA_IFNAME, i.Name)
 	m.PutAttr(linux.IFLA_MTU, primitive.AllocateUint32(i.MTU))
 
-	// IFLA_OPERSTATE is RFC 2863. Report IF_OPER_UP when IFF_UP is set,
+	// IFLA_OPERSTATE is RFC 2863. Report IF_OPER_UP when IFF_RUNNING is set,
 	// otherwise IF_OPER_DOWN.
 	operState := uint8(linux.IF_OPER_DOWN)
-	if i.Flags&linux.IFF_UP != 0 {
+	if i.Flags&linux.IFF_RUNNING != 0 {
 		operState = linux.IF_OPER_UP
 	}
 	m.PutAttr(linux.IFLA_OPERSTATE, primitive.AllocateUint8(operState))
@@ -301,8 +301,7 @@ func (p *Protocol) dumpAddrs(ctx context.Context, s *netlink.Socket, msg *nlmsg.
 	// RTM_GETADDR dump requests need not contain anything more than the
 	// netlink header and 1 byte protocol family common to all
 	// NETLINK_ROUTE requests.
-	//
-	// TODO(b/68878065): Filter output by passed protocol family.
+	family := dumpFamily(msg)
 
 	// The RTM_GETADDR dump response is a set of RTM_NEWADDR messages each
 	// containing an InterfaceAddrMessage followed by a set of netlink
@@ -322,6 +321,9 @@ func (p *Protocol) dumpAddrs(ctx context.Context, s *netlink.Socket, msg *nlmsg.
 	for _, id := range stack.InterfaceIDs() {
 		iface := interfaces[id]
 		for _, a := range ifAddrs[id] {
+			if family != linux.AF_UNSPEC && a.Family != family {
+				continue
+			}
 			p.AddAddrMessage(ms, linux.RTM_NEWADDR, id, iface, a)
 		}
 	}
@@ -510,6 +512,15 @@ func (p *Protocol) dumpRoutes(ctx context.Context, s *netlink.Socket, msg *nlmsg
 	if hdr.Flags&(linux.NLM_F_DUMP|linux.NLM_F_ROOT) != 0 {
 		// We always send back an NLMSG_DONE.
 		ms.Multi = true
+		if family := dumpFamily(msg); family != linux.AF_UNSPEC {
+			var familyRoutes []inet.Route
+			for _, rt := range routeTables {
+				if rt.Family == family {
+					familyRoutes = append(familyRoutes, rt)
+				}
+			}
+			routeTables = familyRoutes
+		}
 	} else if hdr.Flags&linux.NLM_F_REQUEST != 0 {
 		family, dst, err := parseForDestination(msg)
 		if err != nil {
@@ -607,6 +618,10 @@ func (p *Protocol) newAddr(ctx context.Context, s *netlink.Socket, msg *nlmsg.Me
 		return syserr.ErrInvalidArgument
 	}
 
+	// IFA_LOCAL is the local address of the interface. IFA_ADDRESS is the
+	// prefix or peer address. If an IPv6 request has no IFA_LOCAL,
+	// IFA_ADDRESS is the local address.
+	var local, address, label []byte
 	for !attrs.Empty() {
 		ahdr, value, rest, ok := attrs.ParseFirst()
 		if !ok {
@@ -614,28 +629,21 @@ func (p *Protocol) newAddr(ctx context.Context, s *netlink.Socket, msg *nlmsg.Me
 		}
 		attrs = rest
 
-		// NOTE: A netlink message will contain multiple header attributes.
-		// Both the IFA_ADDRESS and IFA_LOCAL attributes are typically sent
-		// with IFA_ADDRESS being a prefix address and IFA_LOCAL being the
-		// local interface address. We add the local interface address here
-		// and ignore the IFA_ADDRESS.
 		switch ahdr.Type {
+		case linux.IFA_UNSPEC:
 		case linux.IFA_LOCAL:
-			err := stack.AddInterfaceAddr(withOrigin(ctx, s, msg), int32(ifa.Index), inet.InterfaceAddr{
-				Family:    ifa.Family,
-				PrefixLen: ifa.PrefixLen,
-				Flags:     ifa.Flags,
-				Addr:      value,
-			})
-			if linuxerr.Equals(linuxerr.EEXIST, err) {
-				flags := msg.Header().Flags
-				if flags&linux.NLM_F_EXCL != 0 {
-					return syserr.ErrExists
-				}
-			} else if err != nil {
-				return syserr.ErrInvalidArgument
-			}
+			local = value
 		case linux.IFA_ADDRESS:
+			address = value
+		case linux.IFA_LABEL:
+			// Only IPv4 addresses have labels.
+			if ifa.Family != linux.AF_INET {
+				break
+			}
+			if len(value) == 0 || len(bytes.TrimSuffix(value, []byte{0})) >= linux.IFNAMSIZ {
+				return syserr.ErrRange
+			}
+			label = value
 		case linux.IFA_BROADCAST:
 			// TODO(b/340929168): support IFA_BROADCAST. The standard
 			// broadcast address (the last IP address of the subnet) is
@@ -644,6 +652,38 @@ func (p *Protocol) newAddr(ctx context.Context, s *netlink.Socket, msg *nlmsg.Me
 			ctx.Warningf("Unknown attribute: %v", ahdr.Type)
 			return syserr.ErrNotSupported
 		}
+	}
+
+	addr := local
+	if addr == nil && ifa.Family == linux.AF_INET6 {
+		addr = address
+	}
+	if addr == nil {
+		return syserr.ErrInvalidArgument
+	}
+
+	// gVisor keeps no label for each address. The address dump reports the
+	// interface name as the label.
+	if label != nil {
+		name, _, _ := bytes.Cut(label, []byte{0})
+		if iface, ok := stack.Interfaces()[int32(ifa.Index)]; ok && string(name) != iface.Name {
+			return syserr.ErrNotSupported
+		}
+	}
+
+	err := stack.AddInterfaceAddr(withOrigin(ctx, s, msg), int32(ifa.Index), inet.InterfaceAddr{
+		Family:    ifa.Family,
+		PrefixLen: ifa.PrefixLen,
+		Flags:     ifa.Flags,
+		Addr:      addr,
+	})
+	if linuxerr.Equals(linuxerr.EEXIST, err) {
+		flags := msg.Header().Flags
+		if flags&linux.NLM_F_EXCL != 0 {
+			return syserr.ErrExists
+		}
+	} else if err != nil {
+		return syserr.ErrInvalidArgument
 	}
 	return nil
 }
@@ -692,6 +732,23 @@ func (p *Protocol) delAddr(ctx context.Context, s *netlink.Socket, msg *nlmsg.Me
 	}
 
 	return nil
+}
+
+// dumpFamily returns the address family that an RTM_GETADDR or RTM_GETROUTE
+// dump is restricted to, or AF_UNSPEC if it covers all families. As in Linux,
+// families without a dedicated dump handler fall back to the AF_UNSPEC one.
+// See net/core/rtnetlink.c:rtnetlink_rcv_msg.
+func dumpFamily(msg *nlmsg.Message) uint8 {
+	var family primitive.Uint8
+	if _, ok := msg.GetData(&family); !ok {
+		return linux.AF_UNSPEC
+	}
+	switch uint8(family) {
+	case linux.AF_INET, linux.AF_INET6:
+		return uint8(family)
+	default:
+		return linux.AF_UNSPEC
+	}
 }
 
 // ProcessMessage implements netlink.Protocol.ProcessMessage.

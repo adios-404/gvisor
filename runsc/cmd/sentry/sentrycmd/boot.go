@@ -18,6 +18,7 @@ package sentrycmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -153,9 +154,6 @@ type Boot struct {
 	// container.
 	totalMem uint64
 
-	// totalHostMem is the total memory reported by host /proc/meminfo.
-	totalHostMem uint64
-
 	// userLogFD is the file descriptor to write user logs to.
 	userLogFD int
 
@@ -210,7 +208,7 @@ type Boot struct {
 
 	// cpuDMALatencyFD is a file descriptor holding /dev/cpu_dma_latency
 	// open to prevent host CPUs from entering deep idle states for the
-	// lifetime of the sandbox. See MaybeCapCPUIdleStates.
+	// lifetime of the sandbox. See sandboxsetup.CPUIdleStateCapEnabled.
 	cpuDMALatencyFD int
 
 	// procMountSyncFD is a file descriptor that has to be closed when the
@@ -221,11 +219,6 @@ type Boot struct {
 	// to unmount /proc on behalf of this process. Only set with setUpRoot
 	// and without rootless.
 	procUmounterFD int
-
-	// procMountSyncFile holds the *os.File for procMountSyncFD when this
-	// process continues without re-exec'ing itself (see
-	// `applyCapsAllThreads`). It keeps the FD alive.
-	procMountSyncFile *os.File
 
 	// syncUsernsFD is the file descriptor that has to be closed when the
 	// boot process should invoke setuid/setgid for root user. This is mainly
@@ -290,7 +283,6 @@ func (b *Boot) SetFlags(f *flag.FlagSet) {
 	f.IntVar(&b.procUmounterFD, "proc-umounter-fd", -1, "file descriptor of the /proc unmounter binary")
 	f.IntVar(&b.syncUsernsFD, "sync-userns-fd", -1, "file descriptor used to synchronize rootless user namespace initialization.")
 	f.Uint64Var(&b.totalMem, "total-memory", 0, "sets the initial amount of total memory to report back to the container")
-	f.Uint64Var(&b.totalHostMem, "total-host-memory", 0, "total memory reported by host /proc/meminfo")
 	f.BoolVar(&b.attached, "attached", false, "if attached is true, kills the sandbox process when the parent process terminates")
 	f.StringVar(&b.productName, "product-name", "", "value to show in /sys/devices/virtual/dmi/id/product_name")
 	f.StringVar(&b.hostTHP.ShmemEnabled, "host-thp-shmem-enabled", "", "value of /sys/kernel/mm/transparent_hugepage/shmem_enabled on the host")
@@ -365,11 +357,13 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 	conf := args[0].(*config.Config)
 
 	timer := starttime.Timer("runsc boot")
+	// LINT.IfChange
 	timer.ReachedAt("Go code running", starttime.GoStartTime())
+	// LINT.ThenChange(../../../container/boot_bench_test.go)
 	timer.Reached("boot subcommand dispatched")
 
-	if hostPageSize := unix.Getpagesize(); hostPageSize != hostarch.PageSize {
-		util.Fatalf("host page size (%d) does not match compiled page size (%d)", hostPageSize, hostarch.PageSize)
+	if err := hostarch.CheckHostPageSize(); err != nil {
+		util.Fatalf("%v", err)
 	}
 
 	// Set traceback level
@@ -448,17 +442,15 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 	}
 	timer.Reached("spec read")
 
-	if specutils.NVProxyEnabled(spec, conf) {
-		if b.cpuDMALatencyFD < 0 {
-			// Best effort; requires root.
-			if gPlatform, err := platformdesc.Lookup(conf.Platform); err == nil && gPlatform.Requirements.FrequentHostThreadWakeups {
-				if fd := sandboxsetup.MaybeCapCPUIdleStates(); fd >= 0 {
-					b.cpuDMALatencyFD = fd
-					argOverride["cpu-dma-latency-fd"] = strconv.Itoa(fd)
-				}
-			}
+	// Best effort; requires root.
+	if b.cpuDMALatencyFD < 0 && sandboxsetup.CPUIdleStateCapEnabled(spec, conf) {
+		if fd := sandboxsetup.CapCPUIdleStates(); fd >= 0 {
+			b.cpuDMALatencyFD = fd
+			argOverride["cpu-dma-latency-fd"] = strconv.Itoa(fd)
 		}
+	}
 
+	if specutils.NVProxyEnabled(spec, conf) {
 		if b.procDriverNvidiaParams == "" {
 			driverCaps, driverCapsErr := specutils.NVProxyDriverCapsAllowed(conf)
 			nvhs, err := nvconf.GetHostSettings(nvconf.HostSettingsOptions{
@@ -482,6 +474,8 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		timer.Reached("set nvproxy flags")
 	}
 
+	// After an exec, only the synchronization FD survives.
+	umountProc := func() { sandboxsetup.UmountProc(b.procMountSyncFD) }
 	if b.setUpRoot {
 		if err := setUpChroot(spec, conf, timer); err != nil {
 			util.Fatalf("error setting up chroot: %v", err)
@@ -504,8 +498,9 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 				defer cmd.Wait()
 				defer w.Close()
 			} else {
-				// Keep `w` alive until UmountProcFile uses it.
-				b.procMountSyncFile = w
+				// This process started the helper. Wait through its Cmd so
+				// Go also closes the pidfd it acquired at Start.
+				umountProc = func() { sandboxsetup.UmountProcFile(w, cmd.Wait) }
 			}
 			if b.procMountSyncFD != -1 {
 				panic("procMountSyncFD is set")
@@ -581,9 +576,9 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		}
 		if b.willReexec() {
 			if config.CgoEnabled {
-				log.Warningf("Need to re-exec in order to drop capabilities, due to cgo build. This slows down gVisor startup. Use a pure-Go gVisor build for faster startup.")
+				log.Warningf("PERF: Need to re-exec in order to drop capabilities, due to cgo build. This slows down gVisor startup. Use a pure-Go gVisor build for faster startup.")
 			} else {
-				log.Infof("Re-execing. FYI, this step isn't necessary when running with root. gVisor will start up faster (and is just as secure) when started as root, as it has to do fewer hoops to get to its as-sandboxed-as-possible state.")
+				log.Infof("PERF: Re-execing. FYI, this step isn't necessary when running with root. gVisor will start up faster (and is just as secure) when started as root, as it has to do fewer hoops to get to its as-sandboxed-as-possible state.")
 			}
 			argOverride["apply-caps"] = "false"
 
@@ -648,21 +643,37 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 	if b.mountsFD >= 0 {
 		// Read resolved mount list and replace the original one from the spec.
 		mountsFile := os.NewFile(uintptr(b.mountsFD), "mounts file")
-		cleanMounts, err := specutils.ReadMounts(mountsFile)
+		resolved, err := specutils.ReadMounts(mountsFile)
 		if err != nil {
 			mountsFile.Close()
 			util.Fatalf("Error reading mounts file: %v", err)
 		}
 		mountsFile.Close()
-		spec.Mounts = cleanMounts
+		if err := specutils.ApplyResolvedMounts(spec, b.goferMountConfs, resolved); err != nil {
+			util.Fatalf("Error applying resolved mounts: %v", err)
+		}
 		timer.Reached("resolved mounts read")
 	}
 
+	procSelfFD := -1
 	if conf.DirectFS {
 		// sandbox should run with a umask of 0, because we want to preserve file
 		// modes exactly as sent by the sentry, which would have already applied
 		// the application umask.
 		unix.Umask(0)
+
+		// Open the bind mount of procfs' self/fd directory set up by
+		// setUpChroot(). It must be opened before /proc is unmounted and
+		// remains usable afterwards.
+		procSelfFDPath := procSelfFDBindMount
+		if conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
+			procSelfFDPath = "/proc/self/fd"
+		}
+		procSelfFD, err = unix.Open(procSelfFDPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			util.Fatalf("opening %q: %v", procSelfFDPath, err)
+		}
+		timer.Reached("procfs self/fd opened")
 	}
 
 	if conf.EnableCoreTags {
@@ -718,6 +729,7 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		StdioFDs:            b.stdioFDs.GetArray(),
 		PassFDs:             b.passFDs.GetArray(),
 		ExecFD:              b.execFD,
+		ProcSelfFD:          procSelfFD,
 		GoferFilestoreFDs:   b.goferFilestoreFDs.GetArray(),
 		GoferMountConfs:     b.goferMountConfs.GetArray(),
 		NumCPU:              b.cpuNum,
@@ -725,7 +737,6 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		CPUQuota:            b.cpuQuota,
 		CPUPeriod:           b.cpuPeriod,
 		TotalMem:            b.totalMem,
-		TotalHostMem:        b.totalHostMem,
 		UserLogFD:           b.userLogFD,
 		RDMASysfs:           rdmaSnap,
 		ProductName:         b.productName,
@@ -751,28 +762,42 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		NoRootContainer:          b.noRootContainer,
 		StartupTimer:             timer,
 	}
+	// LINT.IfChange
 	timer.Reached("creating loader")
+	// LINT.ThenChange(../../../container/boot_bench_test.go)
 	l, err := boot.New(bootArgs)
 	if err != nil {
 		util.Fatalf("creating loader: %v", err)
 	}
+	// LINT.IfChange
 	timer.Reached("loader created")
+	// LINT.ThenChange(../../../container/boot_bench_test.go)
 
 	// Fatalf exits the process and doesn't run defers.
 	// 'l' must be destroyed explicitly after this point!
 
-	if b.procMountSyncFD != -1 {
-		l.PreSeccompCallback = func() {
+	l.PreSeccompCallback = func() {
+		if err := hostmm.SealReadOnlyBinaryMappings(); errors.Is(err, unix.ENOSYS) {
+			log.Warningf("SECURITY: Cannot seal the code and the read-only data of the Sentry: mseal(2) returned ENOSYS.")
+		} else if err != nil {
+			util.Fatalf("sealing the Sentry binary: %v", err)
+		}
+		if b.procMountSyncFD != -1 {
 			// Call validateOpenFDs() before umounting /proc.
-			validateOpenFDs(bootArgs.PassFDs)
+			validateOpenFDs(bootArgs.PassFDs, procSelfFD)
 			// This callback runs on the same goroutine as the rest of sandbox
 			// startup (for now at least...), so safe to record here.
 			timer.Reached("open FDs validated")
 			// Umount /proc right before installing seccomp filters.
-			if b.procMountSyncFile != nil {
-				sandboxsetup.UmountProcFile(b.procMountSyncFile)
-			} else {
-				sandboxsetup.UmountProc(b.procMountSyncFD)
+			umountProc()
+		}
+		// Close the error log (`--log`) so that the sandbox does not hold it
+		// once untrusted code runs, as it can sometimes be connected to a TTY.
+		// After this, `util.Errorf` and `util.Fatalf` write only to `--debug-log`.
+		if errorLog, ok := util.ErrorLogger.(*os.File); ok {
+			util.ErrorLogger = nil
+			if err := errorLog.Close(); err != nil {
+				log.Warningf("Failed to close error log: %v", err)
 			}
 		}
 	}
@@ -804,7 +829,9 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 
 	// Wait for the start signal from runsc.
 	l.WaitForStartSignal()
+	// LINT.IfChange
 	timer.Reached("start signal received")
+	// LINT.ThenChange(../../../container/boot_bench_test.go)
 
 	if b.bootTimesFD != -1 {
 		// Write the startup timeline before Run tells `runsc start` that the
@@ -846,8 +873,8 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 }
 
 // validateOpenFDs checks that the sandbox process does not have any open
-// directory FDs.
-func validateOpenFDs(passFDs []sentryapi.FDMapping) {
+// directory FDs other than procSelfFD.
+func validateOpenFDs(passFDs []sentryapi.FDMapping, procSelfFD int) {
 	passHostFDs := make(map[int]struct{})
 	for _, passFD := range passFDs {
 		passHostFDs[passFD.Host] = struct{}{}
@@ -875,6 +902,9 @@ func validateOpenFDs(passFDs []sentryapi.FDMapping) {
 		fdNo, err := strconv.Atoi(d.Name())
 		if err != nil {
 			return fmt.Errorf("strconv.Atoi(%s) failed: %v", d.Name(), err)
+		}
+		if fdNo == procSelfFD {
+			return nil
 		}
 		dirLink, err := os.Readlink(path)
 		if err != nil {

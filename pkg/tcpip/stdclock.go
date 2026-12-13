@@ -61,7 +61,7 @@ type stdClock struct {
 	//
 	// monotonicOffset is assigned after restore so that the monotonic time
 	// will continue from where it "left off" before saving as part of S/R.
-	monotonicOffset MonotonicTime
+	monotonicOffset MonotonicTime `state:".(MonotonicTime)"`
 }
 
 // highResCounter, if set, returns the time elapsed since an arbitrary point

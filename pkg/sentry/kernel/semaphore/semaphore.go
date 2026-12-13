@@ -563,6 +563,10 @@ func (s *Set) countWaiters(num int32, creds *auth.Credentials, pred func(w *wait
 		return 0, linuxerr.EACCES
 	}
 
+	if s.dead {
+		return 0, linuxerr.EIDRM
+	}
+
 	sem := s.findSem(num)
 	if sem == nil {
 		return 0, linuxerr.ERANGE
@@ -661,10 +665,7 @@ func (s *Set) executeOps(ctx context.Context, ops []linux.Sembuf, pid int32) (ch
 		} else {
 			if op.SemOp < 0 {
 				// Handle 'wait' operation.
-				if -op.SemOp > valueMax {
-					return nil, 0, linuxerr.ERANGE
-				}
-				if -op.SemOp > tmpVals[op.SemNum] {
+				if int32(tmpVals[op.SemNum])+int32(op.SemOp) < 0 {
 					// Not enough resources, must wait.
 					if op.SemFlg&linux.IPC_NOWAIT != 0 {
 						return nil, 0, linuxerr.ErrWouldBlock
@@ -687,10 +688,15 @@ func (s *Set) executeOps(ctx context.Context, ops []linux.Sembuf, pid int32) (ch
 
 	// All operations succeeded, apply them.
 	// TODO(gvisor.dev/issue/137): handle undo operations.
-	for i, v := range tmpVals {
-		s.sems[i].value = v
+	for _, op := range ops {
+		sem := &s.sems[op.SemNum]
+		sem.value = tmpVals[op.SemNum]
+		sem.pid = pid
+	}
+	// A multi-operation waiter may now hit an error before reaching the
+	// semaphore on which it blocked.
+	for i := range s.sems {
 		s.sems[i].wakeWaiters()
-		s.sems[i].pid = pid
 	}
 	s.opTime = ktime.NowFromContext(ctx)
 	return nil, 0, nil
@@ -721,19 +727,13 @@ func (s *Set) Destroy() {
 	// Notify all waiters. They will fail on the next attempt to execute
 	// operations and return error.
 	s.dead = true
-	for _, s := range s.sems {
-		for w := s.waiters.Front(); w != nil; w = w.Next() {
+	for i := range s.sems {
+		waiters := &s.sems[i].waiters
+		for w := waiters.Front(); w != nil; w = w.Next() {
 			w.ch <- struct{}{}
 		}
-		s.waiters.Reset()
+		waiters.Reset()
 	}
-}
-
-func abs(val int16) int16 {
-	if val < 0 {
-		return -val
-	}
-	return val
 }
 
 // wakeWaiters goes over all waiters and checks which of them can be notified.
@@ -742,7 +742,7 @@ func abs(val int16) int16 {
 func (s *sem) wakeWaiters() {
 	// Note that this will release all waiters waiting for 0 too.
 	for w := s.waiters.Front(); w != nil; {
-		if s.value < abs(w.value) {
+		if int32(s.value)+int32(w.value) < 0 {
 			// Still blocked, skip it.
 			w = w.Next()
 			continue

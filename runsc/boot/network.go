@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"syscall"
 
@@ -53,9 +54,14 @@ type Network struct {
 }
 
 func toTcpipRoute(r *sentryapi.Route, id tcpip.NICID) (tcpip.Route, error) {
-	subnet, err := tcpip.NewSubnet(ipToAddress(r.Destination.IP), ipMaskToAddressMask(r.Destination.Mask))
-	if err != nil {
-		return tcpip.Route{}, err
+	address := ipToAddress(r.Destination.IP)
+	ones, bits := r.Destination.Mask.Size()
+	if bits != address.BitLen() || !address.IsValid() {
+		return tcpip.Route{}, fmt.Errorf("invalid route destination %s", r.Destination)
+	}
+	subnet := netip.PrefixFrom(address, ones)
+	if subnet != subnet.Masked() {
+		return tcpip.Route{}, fmt.Errorf("route destination %s has host bits set", r.Destination)
 	}
 	return tcpip.Route{
 		Destination: subnet,
@@ -134,7 +140,7 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 		nicids[link.Name] = nicID
 
 		var linkEP stack.LinkEndpoint
-		linkEP = ethernet.New(loopback.New())
+		linkEP = ethernet.NewWithNetworkMTU(loopback.New())
 		if args.LogPackets {
 			linkEP = sniffer.New(linkEP)
 		}
@@ -142,6 +148,7 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 		log.Infof("Enabling loopback interface %q with id %d on addresses %+v", link.Name, nicID, link.Addresses)
 		opts := stack.NICOptions{
 			Name:               link.Name,
+			Multicast:          link.Multicast,
 			DeliverLinkPackets: true,
 		}
 		if err := n.createNICWithAddrs(nicID, linkEP, opts, link.Addresses); err != nil {
@@ -182,20 +189,13 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 				fdOffset++
 			}
 			mac := tcpip.LinkAddress(link.LinkAddress)
-			linkDispatchMode := dispatchMode
-			if link.IsProxy {
-				// Use Readv for a SOCK_SEQPACKET UDS proxy link so a peer EOF (0-byte
-				// read) stops the dispatcher cleanly instead of busy-spinning in
-				// RecvMMsg.
-				linkDispatchMode = fdbased.Readv
-			}
 
 			linkEP, err := fdbased.New(&fdbased.Options{
 				FDs:                  FDs,
 				MTU:                  uint32(link.MTU),
 				EthernetHeader:       mac != "" && !link.IsProxy,
 				Address:              mac,
-				PacketDispatchMode:   linkDispatchMode,
+				PacketDispatchMode:   dispatchMode,
 				GSOMaxSize:           link.GSOMaxSize,
 				GVisorGSOEnabled:     link.GVisorGSOEnabled,
 				TXChecksumOffload:    link.TXChecksumOffload,
@@ -242,9 +242,11 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 
 			log.Infof("Enabling interface %q with id %d on addresses %+v (%v) w/ %d channels", link.Name, nicID, link.Addresses, mac, link.NumChannels)
 			opts := stack.NICOptions{
-				Name:               link.Name,
-				QDisc:              qDisc,
-				DeliverLinkPackets: true,
+				Name:                             link.Name,
+				Multicast:                        link.Multicast,
+				QDisc:                            qDisc,
+				DeliverLinkPackets:               true,
+				AllowExternalIPv4LoopbackTraffic: link.IsProxy && args.AllowExternalLoopbackTraffic,
 			}
 			if err := n.createNICWithAddrs(nicID, linkEP, opts, link.Addresses); err != nil {
 				return err
@@ -344,6 +346,7 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 		log.Infof("Enabling interface %q with id %d on addresses %+v (%v) w/ %d channels", link.Name, nicID, link.Addresses, mac, link.NumChannels)
 		opts := stack.NICOptions{
 			Name:               link.Name,
+			Multicast:          link.Multicast,
 			QDisc:              qDisc,
 			DeliverLinkPackets: true,
 		}
@@ -424,11 +427,8 @@ func (n *Network) createNICWithAddrs(id tcpip.NICID, ep stack.LinkEndpoint, opts
 	for _, addr := range addrs {
 		proto, tcpipAddr := ipToAddressAndProto(addr.Address)
 		protocolAddr := tcpip.ProtocolAddress{
-			Protocol: proto,
-			AddressWithPrefix: tcpip.AddressWithPrefix{
-				Address:   tcpipAddr,
-				PrefixLen: addr.PrefixLen,
-			},
+			Protocol:          proto,
+			AddressWithPrefix: netip.PrefixFrom(tcpipAddr, addr.PrefixLen),
 		}
 		if err := n.Stack.AddProtocolAddress(id, protocolAddr, stack.AddressProperties{}); err != nil {
 			return fmt.Errorf("AddProtocolAddress(%d, %+v, {}) failed: %s", id, protocolAddr, err)
@@ -437,25 +437,21 @@ func (n *Network) createNICWithAddrs(id tcpip.NICID, ep stack.LinkEndpoint, opts
 	return nil
 }
 
-// ipToAddressAndProto converts IP to tcpip.Address and a protocol number.
-//
-// Note: don't use 'len(ip)' to determine IP version because length is always 16.
-func ipToAddressAndProto(ip net.IP) (tcpip.NetworkProtocolNumber, tcpip.Address) {
-	if i4 := ip.To4(); i4 != nil {
-		return ipv4.ProtocolNumber, tcpip.AddrFromSlice(i4)
+// ipToAddressAndProto converts IP to netip.Addr and a protocol number.
+func ipToAddressAndProto(ip net.IP) (tcpip.NetworkProtocolNumber, netip.Addr) {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return ipv6.ProtocolNumber, netip.Addr{}
 	}
-	return ipv6.ProtocolNumber, tcpip.AddrFromSlice(ip)
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return ipv4.ProtocolNumber, addr
+	}
+	return ipv6.ProtocolNumber, addr
 }
 
-// ipToAddress converts IP to tcpip.Address, ignoring the protocol.
-func ipToAddress(ip net.IP) tcpip.Address {
+// ipToAddress converts IP to netip.Addr, ignoring the protocol.
+func ipToAddress(ip net.IP) netip.Addr {
 	_, addr := ipToAddressAndProto(ip)
 	return addr
-}
-
-// ipMaskToAddressMask converts IPMask to tcpip.AddressMask, ignoring the
-// protocol.
-func ipMaskToAddressMask(ipMask net.IPMask) tcpip.AddressMask {
-	addr := ipToAddress(net.IP(ipMask))
-	return tcpip.MaskFromBytes(addr.AsSlice())
 }

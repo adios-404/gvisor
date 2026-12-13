@@ -198,21 +198,15 @@ type FilesystemOpts struct {
 	SourceTarFSCheckpoint bool
 }
 
-// Amount of total physical RAM, in bytes. It is immutable after initialization.
-var totalHostMem uint64
-
-// SetTotalHostMem tells the tmpfs implementation how much physical RAM is available,
-// which is used to calculate size limits for tmpfs mounts. For tmpfs mounts that do
-// not specify a size= mount option, the default is 50% of the available memory.
-// Userspace can also specify a percentage in terms of this value.
-func SetTotalHostMem(hostMem uint64) {
-	totalHostMem = hostMem
-}
-
+// getDefaultSizeLimit returns the size limit, in bytes, of a tmpfs mount that
+// does not specify a size= mount option: 50% of usage.MaximumTotalMemoryBytes,
+// the upper bound of the total memory that the Sentry reports in sysinfo(2)
+// and /proc/meminfo. runsc sets both this bound and
+// usage.MinimumTotalMemoryBytes to the sandbox's total memory, so the two
+// values are equal. If there is no bound, the default size is effectively
+// unlimited.
 func getDefaultSizeLimit(disable bool) uint64 {
-	// As per tmpfs(5), the default size limit is 50% of total physical RAM.
-	// See mm/shmem.c:shmem_default_max_blocks().
-	defaultSizeLimit := totalHostMem / 2
+	defaultSizeLimit := usage.MaximumTotalMemoryBytes / 2
 
 	if disable || defaultSizeLimit == 0 {
 		// The size limit is used to populate statfs(2) results. If Linux tmpfs is
@@ -230,7 +224,7 @@ func getDefaultInodeLimit(disable bool) uint64 {
 		return 0
 	}
 
-	return (totalHostMem >> hostarch.PageShift) / 2
+	return (usage.MaximumTotalMemoryBytes >> hostarch.PageShift) / 2
 }
 
 // GetFilesystem implements vfs.FilesystemType.GetFilesystem.
@@ -471,7 +465,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		if tmpfsOpts.SourceTarFSCheckpoint {
 			cb = &fsckptTarReaderCallbacks{fs: &fs}
 		} else {
-			cb = tarDefaultReaderCallbacks{}
+			cb = &tarDefaultReaderCallbacks{}
 		}
 		timeUntarStart := time.Now()
 		if err := fs.tarRead(ctx, tmpfsOpts.SourceTar, cb); err != nil {
@@ -638,6 +632,11 @@ func (d *dentry) Watches() *vfs.Watches {
 	return &d.inode.watches
 }
 
+// LandlockSlot implements vfs.DentryImpl.LandlockSlot.
+func (d *dentry) LandlockSlot() vfs.LandlockSlot {
+	return &d.inode.landlock
+}
+
 // OnZeroWatches implements vfs.Dentry.OnZeroWatches.
 func (d *dentry) OnZeroWatches(context.Context) {}
 
@@ -688,6 +687,9 @@ type inode struct {
 
 	// Inotify watches for this inode.
 	watches vfs.Watches
+
+	// landlock holds the Landlock object of this inode.
+	landlock vfs.LandlockFileSlot
 
 	impl any // immutable
 }
@@ -859,9 +861,7 @@ func (i *inode) statTo(stat *linux.Statx) {
 	switch impl := i.impl.(type) {
 	case *regularFile:
 		stat.Size = uint64(impl.size.Load())
-		// TODO(jamieliu): This should be impl.data.Span() / 512, but this is
-		// too expensive to compute here. Cache it in regularFile.
-		stat.Blocks = allocatedBlocksForSize(stat.Size)
+		stat.Blocks = impl.pages.Load() * (uint64(hostarch.PageSize) / 512)
 	case *directory:
 		stat.Size = direntSize * (2 + uint64(impl.numChildren.Load()))
 		// stat.Blocks is 0.
@@ -1015,15 +1015,6 @@ func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs.
 	}
 
 	return nil
-}
-
-// allocatedBlocksForSize returns the number of 512B blocks needed to
-// accommodate the given size in bytes, as appropriate for struct
-// stat::st_blocks and struct statx::stx_blocks. (Note that this 512B block
-// size is independent of the "preferred block size for I/O", struct
-// stat::st_blksize and struct statx::stx_blksize.)
-func allocatedBlocksForSize(size uint64) uint64 {
-	return (size + 511) / 512
 }
 
 func (i *inode) direntType() uint8 {
@@ -1372,10 +1363,10 @@ func parseSize(s string) (uint64, bool, error) {
 		count = count << 10
 		s = s[:len(s)-1]
 	case '%':
-		if totalHostMem == 0 {
+		if usage.MaximumTotalMemoryBytes == 0 {
 			return 0, false, fmt.Errorf("could not determine size limit as total system memory is unknown")
 		}
-		count *= totalHostMem / 100
+		count *= usage.MaximumTotalMemoryBytes / 100
 		s = s[:len(s)-1]
 		percentageUsed = true
 	}

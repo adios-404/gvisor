@@ -63,6 +63,19 @@ func prepareSeccompRules(stubSysmsgStart,
 	copySeccompRulesToStub(instrs, stubSyscallRules, stubSyscallRulesLen)
 }
 
+// stubLayout returns the layout of the stub mapping.
+func stubLayout() stubfilter.StubLayout {
+	return stubfilter.StubLayout{
+		MaxUserAddress: uint64(maxStubUserAddress),
+		Start:          uint64(stubStart),
+		SysmsgStart:    uint64(stubSysmsgStart),
+		SigreturnIP:    uint64(stubSysmsgStart) + uint64(sysmsg.Sighandler_blob_offset____export_restore_rt_end),
+		ExecMapEnd:     uint64(stubSysmsgRules),
+		SyscallRules:   uint64(stubSyscallRules),
+		ROMapEnd:       uint64(stubROMapEnd),
+	}
+}
+
 // renderStubFilter renders the precompiled stubfilter program with the given
 // name.
 func renderStubFilter(name string, vars precompiledseccomp.Values) []bpf.Instruction {
@@ -107,6 +120,13 @@ func copySeccompRulesToStub(instrs []bpf.Instruction, stubAddr, size uintptr) {
 
 type mapsRegion struct {
 	start, end uintptr
+}
+
+// stubGlobal returns a pointer to the 64-bit global variable of the stub code
+// at the given offset in sysmsg.SighandlerBlob, which has been copied to
+// stubSysmsg (see stubInit).
+func stubGlobal(stubSysmsg []byte, offset int) *uint64 {
+	return (*uint64)(unsafe.Pointer(&stubSysmsg[offset]))
 }
 
 // parseMaps parses the /proc/self/maps file and returns regions where the stub
@@ -170,6 +190,17 @@ func parseMaps(stubAreaStart, stubAreaEnd, minLen uintptr) ([]mapsRegion, error)
 	}
 
 	return regions, nil
+}
+
+// alignStubStart returns the lowest address (>= start) such that all
+// addresses in `[addr, addr+length]` have the same upper 32 bits.
+//
+// Precondition: `length` < 4 GiB.
+func alignStubStart(start, length uintptr) uintptr {
+	if start>>32 == (start+length)>>32 {
+		return start
+	}
+	return (start + length) &^ 0xffffffff
 }
 
 // stubInit allocates and  initializes the stub memory region which includes:
@@ -244,7 +275,7 @@ func stubInit() {
 	for i := 0; i < 32; i++ {
 		if i == 0 { // fast path
 			// Randomize stubStart address.
-			randomOffset := uintptr(rand.Uint64() * hostarch.PageSize)
+			randomOffset := uintptr(rand.Uint64()) * hostarch.PageSize
 			maxRandomOffset := maxRandomOffsetOfStubAddress - mapLen
 			stubStart = maxStubUserAddress + randomOffset%maxRandomOffset
 		} else {
@@ -259,6 +290,9 @@ func stubInit() {
 			r := regions[rand.Uint64()%uint64(n)]
 			stubStart = r.start + uintptr(rand.Uint64())*hostarch.PageSize%(r.end-r.start-stubROMapEnd)
 		}
+		// The StubProcess seccomp program requires all addresses in
+		// [stubStart, stubStart+stubROMapEnd] to have the same upper 32 bits.
+		stubStart = alignStubStart(stubStart, stubROMapEnd)
 		// Map the target address for the stub.
 		addr, _ := hostsyscall.RawSyscall6(
 			unix.SYS_MMAP,
@@ -309,21 +343,16 @@ func stubInit() {
 	copy(targetSlice, sysmsg.SighandlerBlob)
 
 	// Initialize stub globals
-	p := (*uint64)(unsafe.Pointer(stubSysmsgStart + uintptr(sysmsg.Sighandler_blob_offset____export_deep_sleep_timeout)))
-	*p = deepSleepTimeout
-	p = (*uint64)(unsafe.Pointer(stubSysmsgStart + uintptr(sysmsg.Sighandler_blob_offset____export_context_region)))
-	*p = uint64(stubContextRegion)
-	p = (*uint64)(unsafe.Pointer(stubSysmsgStart + uintptr(sysmsg.Sighandler_blob_offset____export_stub_start)))
-	*p = uint64(stubStart)
-	archState := (*sysmsg.ArchState)(unsafe.Pointer(stubSysmsgStart + uintptr(sysmsg.Sighandler_blob_offset____export_arch_state)))
+	*stubGlobal(targetSlice, sysmsg.Sighandler_blob_offset____export_deep_sleep_timeout) = deepSleepTimeout
+	*stubGlobal(targetSlice, sysmsg.Sighandler_blob_offset____export_context_region) = uint64(stubContextRegion)
+	*stubGlobal(targetSlice, sysmsg.Sighandler_blob_offset____export_stub_start) = uint64(stubStart)
+	archState := (*sysmsg.ArchState)(unsafe.Pointer(&targetSlice[sysmsg.Sighandler_blob_offset____export_arch_state]))
 	archState.Init()
-	p = (*uint64)(unsafe.Pointer(stubSysmsgStart + uintptr(sysmsg.Sighandler_blob_offset____export_context_queue_addr)))
-	*p = uint64(stubContextQueueRegion)
-	p = (*uint64)(unsafe.Pointer(stubSysmsgStart + uintptr(sysmsg.Sighandler_blob_offset____export_spinning_queue_addr)))
-	*p = uint64(stubSpinningThreadQueueAddr)
+	initStubArchGlobals(targetSlice)
+	*stubGlobal(targetSlice, sysmsg.Sighandler_blob_offset____export_context_queue_addr) = uint64(stubContextQueueRegion)
+	*stubGlobal(targetSlice, sysmsg.Sighandler_blob_offset____export_spinning_queue_addr) = uint64(stubSpinningThreadQueueAddr)
 	if disableSyscallPatching {
-		p = (*uint64)(unsafe.Pointer(stubSysmsgStart + uintptr(sysmsg.Sighandler_blob_offset____export_disable_syscall_patching)))
-		*p = 1
+		*stubGlobal(targetSlice, sysmsg.Sighandler_blob_offset____export_disable_syscall_patching) = 1
 	}
 
 	prepareSeccompRules(stubSysmsgStart,

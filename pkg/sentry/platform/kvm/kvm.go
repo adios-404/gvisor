@@ -78,8 +78,8 @@ var (
 
 // New returns a new KVM-based implementation of the platform interface.
 func New(deviceFile *fd.FD, config Config) (*KVM, error) {
-	if hostPageSize := unix.Getpagesize(); hostPageSize != hostarch.PageSize {
-		return nil, fmt.Errorf("KVM platform requires a %d-byte page host, but the host page size is %d bytes", hostarch.PageSize, hostPageSize)
+	if err := hostarch.CheckHostPageSize(); err != nil {
+		return nil, fmt.Errorf("KVM platform: %w", err)
 	}
 	mbCh := hostmm.Probe(true)
 	fd := deviceFile.FD()
@@ -149,7 +149,7 @@ func (*KVM) MapUnit() uint64 {
 
 // MinUserAddress returns the lowest available address.
 func (*KVM) MinUserAddress() hostarch.Addr {
-	return hostarch.PageSize
+	return hostarch.Addr(hostarch.PageSize)
 }
 
 // MaxUserAddress returns the first address that may not be used.
@@ -171,9 +171,9 @@ func (k *KVM) NewAddressSpace(opts platform.AddressSpaceOptions) (platform.Addre
 }
 
 // ConcurrencyCount implements platform.Platform.ConcurrencyCount.
-// KVM can't run more than maxVCPUs contexts concurrently.
+// KVM can't run more than userVCPUs contexts concurrently.
 func (k *KVM) ConcurrencyCount() int {
-	return k.machine.maxVCPUs
+	return k.machine.userVCPUs
 }
 
 // HasCPUNumbers implements platform.Platform.HasCPUNumbers.
@@ -186,7 +186,7 @@ func (k *KVM) NumCPUs() int {
 	if !k.HasCPUNumbers() {
 		panic("platform is not configured to use CPU numbers")
 	}
-	return k.machine.maxVCPUs
+	return k.machine.userVCPUs
 }
 
 // DetectsCPUPreemption implements platform.Platform.DetectsCPUPreemption.
@@ -196,7 +196,8 @@ func (*KVM) DetectsCPUPreemption() bool {
 
 // PreemptAllCPUs implements platform.Platform.PreemptAllCPUs.
 func (k *KVM) PreemptAllCPUs() error {
-	for _, c := range k.machine.vCPUsByID {
+	// Reserved vCPUs never run application code.
+	for _, c := range k.machine.vCPUsByID[:k.machine.userVCPUs] {
 		c.lastCtx.Store(nil)
 		c.BounceToHost()
 	}

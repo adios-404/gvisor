@@ -85,9 +85,7 @@ func (d *Device) SetPersistent(v bool) error {
 		return linuxerr.EBADFD
 	}
 
-	d.endpoint.setPersistent(v)
-
-	return nil
+	return d.endpoint.setPersistent(v)
 }
 
 // Release releases the device's reference to its attached endpoint.
@@ -178,10 +176,13 @@ func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string,
 		if endpoint.name == "" {
 			endpoint.name = fmt.Sprintf("%s%d", prefix, id)
 		}
+		// Linux's tun_net_initialize sets IFF_MULTICAST for TUN and uses
+		// ether_setup for TAP.
 		err := s.CreateNICWithOptions(id, packetsocket.New(endpoint), stack.NICOptions{
-			Name:   endpoint.name,
-			Kind:   "tun",
-			MinMTU: header.IPv4MinimumMTU,
+			Name:      endpoint.name,
+			Kind:      "tun",
+			Multicast: true,
+			MinMTU:    header.IPv4MinimumMTU,
 			// Linux drivers/net/tun.c:tun_net_initialize sets max_mtu to
 			// MAX_MTU minus hard_header_len, excluding packet-info bytes.
 			MaxMTU: maxMTU - uint32(endpoint.MaxHeaderLength()),
@@ -219,10 +220,12 @@ func (d *Device) MTU() (uint32, error) {
 	return endpoint.MTU(), nil
 }
 
-// Write injects one inbound packet into the network interface.
+// Write takes ownership of data and injects one inbound packet into the network
+// interface.
 //
 // +checklocksexclude:d.mu
-func (d *Device) Write(data *buffer.View) (int64, error) {
+func (d *Device) Write(data buffer.Buffer) (int64, error) {
+	defer data.Release()
 	d.mu.RLock()
 	endpoint := d.endpoint
 	flags := d.flags
@@ -234,34 +237,28 @@ func (d *Device) Write(data *buffer.View) (int64, error) {
 		return 0, linuxerr.EIO
 	}
 
-	dataLen := int64(data.Size())
+	dataLen := data.Size()
 
-	// Packet information.
+	// ReadAt may return io.EOF with a complete header, so check the count.
 	var pktInfoHdr PacketInfoHeader
 	if !flags.NoPacketInfo {
-		if dataLen < PacketInfoHeaderSize {
+		var hdr [PacketInfoHeaderSize]byte
+		if n, _ := data.ReadAt(hdr[:], 0); n != len(hdr) {
 			// Ignore bad packet.
 			return dataLen, nil
 		}
-		pktInfoHdrView := data.Clone()
-		defer pktInfoHdrView.Release()
-		pktInfoHdrView.CapLength(PacketInfoHeaderSize)
-		pktInfoHdr = PacketInfoHeader(pktInfoHdrView.AsSlice())
-		data.TrimFront(PacketInfoHeaderSize)
+		pktInfoHdr = PacketInfoHeader(hdr[:])
 	}
 
 	// Ethernet header (TAP only).
 	var ethHdr header.Ethernet
 	if flags.TAP {
-		if data.Size() < header.EthernetMinimumSize {
+		var hdr [header.EthernetMinimumSize]byte
+		if n, _ := data.ReadAt(hdr[:], int64(len(pktInfoHdr))); n != len(hdr) {
 			// Ignore bad packet.
 			return dataLen, nil
 		}
-		ethHdrView := data.Clone()
-		defer ethHdrView.Release()
-		ethHdrView.CapLength(header.EthernetMinimumSize)
-		ethHdr = header.Ethernet(ethHdrView.AsSlice())
-		data.TrimFront(header.EthernetMinimumSize)
+		ethHdr = header.Ethernet(hdr[:])
 	}
 
 	// Try to determine network protocol number, default zero.
@@ -274,11 +271,12 @@ func (d *Device) Write(data *buffer.View) (int64, error) {
 	case flags.TUN:
 		// TUN interface with IFF_NO_PI enabled, thus
 		// we need to determine protocol from version field
-		if data.Size() == 0 {
+		var first [1]byte
+		if n, _ := data.ReadAt(first[:], 0); n != len(first) {
 			// Ignore bad packet.
 			return dataLen, nil
 		}
-		version := data.AsSlice()[0] >> 4
+		version := first[0] >> 4
 		switch version {
 		case 4:
 			protocol = header.IPv4ProtocolNumber
@@ -287,57 +285,49 @@ func (d *Device) Write(data *buffer.View) (int64, error) {
 		}
 	}
 
+	data.TrimFront(int64(len(pktInfoHdr) + len(ethHdr)))
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 		ReserveHeaderBytes: len(ethHdr),
-		Payload:            buffer.MakeWithView(data.Clone()),
 	})
 	defer pkt.DecRef()
+	pkt.Data().MergeBuffer(&data)
 	copy(pkt.LinkHeader().Push(len(ethHdr)), ethHdr)
 	endpoint.InjectInbound(protocol, pkt)
 	return dataLen, nil
 }
 
-// Read reads one outgoing packet from the network interface.
+// Read reads one outgoing packet from the network interface. The caller owns
+// the returned buffer.
 //
 // +checklocksexclude:d.mu
-func (d *Device) Read() (*buffer.View, error) {
+func (d *Device) Read() (buffer.Buffer, error) {
 	d.mu.RLock()
 	endpoint := d.endpoint
 	noPacketInfo := d.flags.NoPacketInfo
 	d.mu.RUnlock()
 	if endpoint == nil {
-		return nil, linuxerr.EBADFD
+		return buffer.Buffer{}, linuxerr.EBADFD
 	}
 
 	pkt := endpoint.Read()
 	if pkt == nil {
-		return nil, linuxerr.ErrWouldBlock
+		return buffer.Buffer{}, linuxerr.ErrWouldBlock
 	}
-	v := encodePkt(pkt, noPacketInfo)
+	data := pkt.ToBuffer()
+	protocol := pkt.NetworkProtocolNumber
 	pkt.DecRef()
-	return v, nil
-}
-
-// encodePkt encodes packet for fd side.
-func encodePkt(pkt *stack.PacketBuffer, noPacketInfo bool) *buffer.View {
-	var view *buffer.View
 
 	// Packet information.
 	if !noPacketInfo {
-		view = buffer.NewView(PacketInfoHeaderSize + pkt.Size())
-		view.Grow(PacketInfoHeaderSize)
+		view := buffer.NewViewSize(PacketInfoHeaderSize)
 		hdr := PacketInfoHeader(view.AsSlice())
 		hdr.Encode(&PacketInfoFields{
-			Protocol: pkt.NetworkProtocolNumber,
+			Protocol: protocol,
 		})
-		pktView := pkt.ToView()
-		view.Write(pktView.AsSlice())
-		pktView.Release()
-	} else {
-		view = pkt.ToView()
+		data.Prepend(view)
 	}
 
-	return view
+	return data, nil
 }
 
 // Name returns the name of the attached network interface. Empty string if
@@ -398,6 +388,8 @@ type tunEndpoint struct {
 	mu endpointMutex `state:"nosave"`
 	// +checklocks:mu
 	onCloseAction func() `state:"nosave"`
+	// The endpoint owns a reference while persistent is true.
+	//
 	// +checklocks:mu
 	persistent bool
 	// +checklocks:mu
@@ -405,20 +397,25 @@ type tunEndpoint struct {
 }
 
 // +checklocksexclude:e.mu
-func (e *tunEndpoint) setPersistent(v bool) {
+func (e *tunEndpoint) setPersistent(v bool) error {
 	e.mu.Lock()
-	if e.persistent == v || e.closed {
+	if e.closed {
 		e.mu.Unlock()
-		return
+		return linuxerr.EBADFD
+	}
+	if e.persistent == v {
+		e.mu.Unlock()
+		return nil
+	}
+	if v {
+		e.IncRef()
 	}
 	e.persistent = v
 	e.mu.Unlock()
-	// Update refs without holding the lock.
-	if v {
-		e.IncRef()
-	} else {
+	if !v {
 		e.DecRef(context.Background())
 	}
+	return nil
 }
 
 // +checklocksexclude:e.mu
@@ -430,6 +427,7 @@ func (e *tunEndpoint) Close() {
 	}
 	e.closed = true
 	decref := e.persistent
+	e.persistent = false
 	action := e.onCloseAction
 	e.onCloseAction = nil
 	e.mu.Unlock()

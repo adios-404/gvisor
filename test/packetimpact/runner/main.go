@@ -190,17 +190,16 @@ func main() {
 	case <-ctx.Done():
 		log.Fatalf("background tasks exited early: %s", g.Wait())
 	case err := <-testResult:
+		exitStatus, ok := errors.AsType[*exec.ExitError](err)
 		switch {
-		case err != nil == expectFailure:
-			// Expected.
-		case expectFailure:
-			log.Fatalf("the test is expected to fail, but it succeeded")
-		case err != nil:
-			var exitStatus *exec.ExitError
-			if errors.As(err, &exitStatus) {
-				os.Exit(exitStatus.ExitCode())
+		case err == nil:
+			if expectFailure {
+				log.Fatal("the test is expected to fail, but it succeeded")
 			}
-			log.Fatalf("unknown error when executing test: %s", err)
+		case !ok || !exitStatus.Exited():
+			log.Fatalf("running testbench %q: %v", testBinary, err)
+		case !expectFailure:
+			os.Exit(exitStatus.ExitCode())
 		}
 	}
 }
@@ -342,8 +341,8 @@ func (d *dutProcess) bootstrap(ctx context.Context) (testbench.DUTInfo, func() e
 		return testbench.DUTInfo{}, nil, fmt.Errorf("failed to gather information about the testbench: %w", err)
 	}
 	dutInfo.Net.LocalMAC = testIface.Attrs().HardwareAddr
-	dutInfo.Net.LocalIPv4 = testIPv4.IP.To4()
-	dutInfo.Net.LocalIPv6 = testIPv6.IP
+	dutInfo.Net.LocalIPv4 = testIPv4.Addr()
+	dutInfo.Net.LocalIPv6 = testIPv6.Addr()
 	dutInfo.Net.LocalDevID = uint32(testIface.Attrs().Index)
 	dutInfo.Net.LocalDevName = testIface.Attrs().Name
 	return dutInfo, d.cmd.Wait, nil
