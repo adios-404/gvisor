@@ -707,6 +707,18 @@ func TestRestoreRetransmitTimer(t *testing.T) {
 			wantFlags:        header.TCPFlagAck,
 		},
 		{
+			// The probe interval doubled before save, and the restored
+			// endpoint keeps it.
+			name:             "ZeroWindowProbeBackedOff",
+			rcvWnd:           0,
+			data:             data,
+			expireBeforeSave: true,
+			want:             sendsSegment,
+			wantSeq:          0,
+			wantPayloadLen:   1,
+			wantFlags:        header.TCPFlagAck,
+		},
+		{
 			// The probe sent before save used up the retries, so the
 			// endpoint gives up instead of probing again.
 			name:             "ZeroWindowProbeRetriesExhausted",

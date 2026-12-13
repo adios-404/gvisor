@@ -157,7 +157,7 @@ type sender struct {
 	// or zero before the first probe sent with no data in flight.
 	//
 	// +checklocks:ep.mu
-	zeroWindowProbeInterval time.Duration `state:"nosave"`
+	zeroWindowProbeInterval time.Duration
 
 	// writeNext is the next segment to write that hasn't already been
 	// written, i.e. the first payload starting at SND.NXT.
@@ -1098,9 +1098,10 @@ func (s *sender) sendZeroWindowProbe(timeout time.Duration) {
 func (s *sender) enableZeroWindowProbing() {
 	// The probe shares the retransmission timer. Preserve an existing
 	// probe's deadline across writes, but rearm the timer if an ACK
-	// stopped it after acknowledging all outstanding data.
+	// stopped it after acknowledging all outstanding data. A rearmed
+	// timer keeps the current probe interval.
 	if !s.zeroWindowProbing || !s.resendTimer.enabled() {
-		s.resendTimer.enable(s.RTO)
+		s.resendTimer.enable(max(s.zeroWindowProbeInterval, s.RTO))
 	}
 	s.zeroWindowProbing = true
 	if s.firstRetransmittedSegXmitTime == (tcpip.MonotonicTime{}) {
