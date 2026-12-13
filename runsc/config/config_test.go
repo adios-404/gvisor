@@ -150,6 +150,42 @@ func TestFromFlags(t *testing.T) {
 	if c.Netgofer != NetgoferModeProxyLoopback || !c.Netgofer.Enabled() || !c.Netgofer.AllowLoopback() {
 		t.Errorf("Netgofer=%v Enabled()=%v AllowLoopback()=%v, want NetgoferModeProxyLoopback, true, true", c.Netgofer, c.Netgofer.Enabled(), c.Netgofer.AllowLoopback())
 	}
+	if err := testFlags.Lookup("netgofer").Value.Set("proxy"); err != nil {
+		t.Fatal(err)
+	}
+	if err := testFlags.Lookup("passt-binary").Value.Set("/usr/bin/passt"); err != nil {
+		t.Fatal(err)
+	}
+	c, err = NewFromFlags(testFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "/usr/bin/passt"; c.PasstBinary != want || c.Netgofer != NetgoferModeProxy {
+		t.Errorf("PasstBinary=%q Netgofer=%v, want %q and %v", c.PasstBinary, c.Netgofer, want, NetgoferModeProxy)
+	}
+	if err := testFlags.Lookup("netgofer").Value.Set("off"); err != nil {
+		t.Fatal(err)
+	}
+	c, err = NewFromFlags(testFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "/usr/bin/passt"; c.PasstBinary != want || c.UseNetworkProxy() {
+		t.Errorf("PasstBinary=%q UseNetworkProxy()=%v, want %q and false", c.PasstBinary, c.UseNetworkProxy(), want)
+	}
+	if err := testFlags.Lookup("passt-binary").Value.Set(""); err != nil {
+		t.Fatal(err)
+	}
+	if err := testFlags.Lookup("rdmaproxy").Value.Set("true"); err != nil {
+		t.Fatal(err)
+	}
+	c, err = NewFromFlags(testFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.RDMAProxy || c.UseNetworkProxy() {
+		t.Errorf("RDMAProxy=%v UseNetworkProxy()=%v, want true and false", c.RDMAProxy, c.UseNetworkProxy())
+	}
 }
 
 func TestToFlagsFromFlags(t *testing.T) {
@@ -354,6 +390,16 @@ func TestValidationFail(t *testing.T) {
 		error string
 	}{
 		{
+			name:  "heap rate without profile",
+			flags: map[string]string{"profile-heap-rate": "1"},
+			error: "profile-heap-rate flag requires enabling profiling",
+		},
+		{
+			name:  "negative heap rate",
+			flags: map[string]string{"profile": "true", "profile-heap-rate": "-1"},
+			error: "profile-heap-rate must be >= 0",
+		},
+		{
 			name: "shared+overlay",
 			flags: map[string]string{
 				"file-access": "shared",
@@ -430,6 +476,22 @@ func TestValidationFail(t *testing.T) {
 				"overlay2": "all:memory",
 			},
 			error: "overlay flag has been replaced with overlay2 flag",
+		},
+		{
+			name: "rdmaproxy+network-proxy-path",
+			flags: map[string]string{
+				"rdmaproxy":          "true",
+				"network-proxy-path": "/run/netproxy.sock",
+			},
+			error: "rdmaproxy flag is incompatible with netgofer and network-proxy-path flags",
+		},
+		{
+			name: "rdmaproxy+netgofer",
+			flags: map[string]string{
+				"rdmaproxy": "true",
+				"netgofer":  "proxy",
+			},
+			error: "rdmaproxy flag is incompatible with netgofer and network-proxy-path flags",
 		},
 		{
 			name: "network-proxy-path+network:none",
@@ -522,6 +584,13 @@ func TestValidationFail(t *testing.T) {
 				"network-proxy-path": "/run/netproxy.sock",
 			},
 			error: "netgofer and network-proxy-path flags cannot both be set",
+		},
+		{
+			name: "passt-binary:relative",
+			flags: map[string]string{
+				"passt-binary": "passt",
+			},
+			error: "passt-binary must be an absolute path",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -759,6 +828,11 @@ func TestOverrideAllowlist(t *testing.T) {
 		{
 			flag:  "network-proxy-path",
 			value: "/run/netproxy.sock",
+			error: "flag override disabled",
+		},
+		{
+			flag:  "passt-binary",
+			value: "/tmp/passt",
 			error: "flag override disabled",
 		},
 		{
@@ -1152,7 +1226,7 @@ func TestBundleValidate(t *testing.T) {
 			bundle: Bundle(map[string]string{"debug": "invalid"}),
 			verify: func(err error) error {
 				// Error differs in open-source version, and internally at Google
-				// https://github.com/google/gvisor/pull/11722#issuecomment-2877847616
+				// https://github.com/gvisor/gvisor/pull/11722#issuecomment-2877847616
 				wantOss := "parse error"
 				wantInternal := `parsing "invalid": invalid syntax`
 				if !strings.Contains(err.Error(), wantOss) && !strings.Contains(err.Error(), wantInternal) {

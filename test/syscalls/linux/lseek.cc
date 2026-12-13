@@ -20,6 +20,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <climits>
 #include <cstdio>
 
 #include "gmock/gmock.h"
@@ -43,6 +44,42 @@ TEST(LseekTest, InvalidWhence) {
       ASSERT_NO_ERRNO_AND_VALUE(Open(path.path(), O_RDWR, 0644));
 
   ASSERT_THAT(lseek(fd.get(), 0, -1), SyscallFailsWithErrno(EINVAL));
+  ASSERT_THAT(lseek(fd.get(), 0, SEEK_HOLE + 1), SyscallFailsWithErrno(EINVAL));
+  ASSERT_THAT(lseek(fd.get(), 0, INT_MAX), SyscallFailsWithErrno(EINVAL));
+}
+
+// lseek on /dev/null succeeds for every valid whence, but an unknown whence
+// still gets EINVAL.
+TEST(LseekTest, InvalidWhenceDevNull) {
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/null", O_RDONLY));
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_HOLE), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(lseek(fd.get(), 0, -1), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_HOLE + 1), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(lseek(fd.get(), 0, INT_MAX), SyscallFailsWithErrno(EINVAL));
+}
+
+// A pipe refuses to seek with ESPIPE, but an unknown whence gets EINVAL first.
+TEST(LseekTest, InvalidWhencePipe) {
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+  EXPECT_THAT(lseek(rfd.get(), 0, SEEK_SET), SyscallFailsWithErrno(ESPIPE));
+  EXPECT_THAT(lseek(rfd.get(), 0, SEEK_HOLE), SyscallFailsWithErrno(ESPIPE));
+  EXPECT_THAT(lseek(rfd.get(), 0, SEEK_HOLE + 1),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(lseek(rfd.get(), 0, INT_MAX), SyscallFailsWithErrno(EINVAL));
+}
+
+// An O_PATH file descriptor gets EBADF, even with an unknown whence.
+TEST(LseekTest, OPathFD) {
+  const TempPath path = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(path.path(), O_PATH));
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_SET), SyscallFailsWithErrno(EBADF));
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_HOLE + 1), SyscallFailsWithErrno(EBADF));
 }
 
 TEST(LseekTest, NegativeOffset) {
@@ -124,6 +161,8 @@ TEST(LseekTest, End) {
 
 TEST(LseekTest, InvalidFD) {
   EXPECT_THAT(lseek(-1, 0, SEEK_SET), SyscallFailsWithErrno(EBADF));
+  // The file descriptor is checked before whence.
+  EXPECT_THAT(lseek(-1, 0, SEEK_HOLE + 1), SyscallFailsWithErrno(EBADF));
 }
 
 TEST(LseekTest, DirCurEnd) {

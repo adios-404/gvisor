@@ -55,9 +55,9 @@ func buildSliceObject(n int) any {
 	return &s
 }
 
-// buildAdoptionObject controls whether the enclosing array is discovered before
-// or after its children's save hooks. Pointer-array capture queues the children;
-// one additional intermediary delays array discovery until those children save.
+// buildAdoptionObject builds a graph in which the encoder reaches the array
+// elements through pointers first. If captured is true, an extra link delays
+// discovery of the array until after its elements have been saved.
 func buildAdoptionObject(n int, captured bool) *benchAdoption {
 	values := make([]benchAdopted, n)
 	pointers := make([]*benchAdopted, n)
@@ -151,10 +151,16 @@ var allAlgos = map[string]struct {
 	Save   func(context.Context, io.Writer, any) (state.Stats, error)
 	Load   func(context.Context, io.Reader, any) (state.Stats, error)
 	MaxPtr int
+	Legacy bool
 }{
 	"state": {
 		Save: state.Save,
 		Load: state.Load,
+	},
+	"wire": {
+		Save:   state.Save,
+		Load:   state.Load,
+		Legacy: true,
 	},
 	"gob": {
 		Save: gobSave,
@@ -163,9 +169,12 @@ var allAlgos = map[string]struct {
 }
 
 func BenchmarkEncoding(b *testing.B) {
+	previous := state.GraphEngineEnabled()
+	b.Cleanup(func() { state.EnableGraphEngine(previous) })
 	for objName, objInfo := range allObjects {
 		for algoName, algoInfo := range allAlgos {
 			b.Run(fmt.Sprintf("%s/%s", objName, algoName), func(b *testing.B) {
+				state.EnableGraphEngine(!algoInfo.Legacy)
 				v := objInfo.New(1024)
 				b.ReportAllocs()
 				for b.Loop() {
@@ -179,9 +188,12 @@ func BenchmarkEncoding(b *testing.B) {
 }
 
 func BenchmarkDecoding(b *testing.B) {
+	previous := state.GraphEngineEnabled()
+	b.Cleanup(func() { state.EnableGraphEngine(previous) })
 	for objName, objInfo := range allObjects {
 		for algoName, algoInfo := range allAlgos {
 			b.Run(fmt.Sprintf("%s/%s", objName, algoName), func(b *testing.B) {
+				state.EnableGraphEngine(!algoInfo.Legacy)
 				v := objInfo.New(1024)
 				buf := new(bytes.Buffer)
 				if _, err := algoInfo.Save(context.Background(), buf, v); err != nil {

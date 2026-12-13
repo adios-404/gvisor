@@ -73,6 +73,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/loader"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
@@ -482,6 +483,10 @@ type Kernel struct {
 	// IOUringEnabled determines if io_uring is enabled.
 	IOUringEnabled bool
 
+	// LandlockEnabled determines if the Landlock syscalls are available. If
+	// false, they fail with ENOSYS. LandlockEnabled is immutable.
+	LandlockEnabled bool
+
 	// MaxKeySetSize is the maximum number of keys in a key set.
 	MaxKeySetSize atomicbitops.Int32
 
@@ -678,7 +683,7 @@ func (k *Kernel) Init(args InitKernelArgs) error {
 		return fmt.Errorf("failed to create pipefs filesystem: %v", err)
 	}
 	defer pipeFilesystem.DecRef(ctx)
-	pipeMount := k.vfs.NewDisconnectedMount(pipeFilesystem, nil, &vfs.MountOptions{})
+	pipeMount := k.vfs.NewDisconnectedMount(pipeFilesystem, nil, &vfs.MountOptions{Internal: true})
 	k.pipeMount = pipeMount
 
 	nsfsFilesystem, err := nsfs.NewFilesystem(&k.vfs)
@@ -686,7 +691,7 @@ func (k *Kernel) Init(args InitKernelArgs) error {
 		return fmt.Errorf("failed to create nsfs filesystem: %v", err)
 	}
 	defer nsfsFilesystem.DecRef(ctx)
-	k.nsfsMount = k.vfs.NewDisconnectedMount(nsfsFilesystem, nil, &vfs.MountOptions{})
+	k.nsfsMount = k.vfs.NewDisconnectedMount(nsfsFilesystem, nil, &vfs.MountOptions{Internal: true})
 	k.rootUserNamespace.SetInode(nsfs.NewInode(ctx, k.nsfsMount, k.rootUserNamespace))
 	k.rootNetworkNamespace.SetInode(nsfs.NewInode(ctx, k.nsfsMount, k.rootNetworkNamespace))
 	k.rootIPCNamespace.SetInode(nsfs.NewInode(ctx, k.nsfsMount, k.rootIPCNamespace))
@@ -709,14 +714,14 @@ func (k *Kernel) Init(args InitKernelArgs) error {
 	}
 	defer tmpfsFilesystem.DecRef(ctx)
 	defer tmpfsRoot.DecRef(ctx)
-	k.shmMount = k.vfs.NewDisconnectedMount(tmpfsFilesystem, tmpfsRoot, &vfs.MountOptions{})
+	k.shmMount = k.vfs.NewDisconnectedMount(tmpfsFilesystem, tmpfsRoot, &vfs.MountOptions{Internal: true})
 
 	socketFilesystem, err := sockfs.NewFilesystem(&k.vfs)
 	if err != nil {
 		return fmt.Errorf("failed to create sockfs filesystem: %v", err)
 	}
 	defer socketFilesystem.DecRef(ctx)
-	k.socketMount = k.vfs.NewDisconnectedMount(socketFilesystem, nil, &vfs.MountOptions{})
+	k.socketMount = k.vfs.NewDisconnectedMount(socketFilesystem, nil, &vfs.MountOptions{Internal: true})
 
 	sysVShmDevMinor, err := k.vfs.GetAnonBlockDevMinor()
 	if err != nil {
@@ -1070,22 +1075,34 @@ func (k *Kernel) armSeccompRestartSyscallBypasses() {
 
 // Preconditions: The kernel must be paused.
 func (k *Kernel) invalidateUnsavableMappings(ctx context.Context) error {
-	invalidated := make(map[*mm.MemoryManager]struct{})
+	invalidatedMMs := make(map[*mm.MemoryManager]struct{})
+	invalidatedMappables := make(map[memmap.Mappable]struct{})
+	invalidateMM := func(memMgr *mm.MemoryManager) error {
+		if memMgr == nil {
+			return nil
+		}
+		if _, ok := invalidatedMMs[memMgr]; ok {
+			return nil
+		}
+		if err := memMgr.InvalidateUnsavable(ctx, invalidatedMappables); err != nil {
+			return err
+		}
+		invalidatedMMs[memMgr] = struct{}{}
+		return nil
+	}
 	k.tasks.mu.RLock()
 	defer k.tasks.mu.RUnlock()
+	if k.tasks.Root == nil {
+		return nil
+	}
 	for t := range k.tasks.Root.tids {
 		// We can skip locking Task.mu here since the kernel is paused.
-		if memMgr := t.image.MemoryManager; memMgr != nil {
-			if _, ok := invalidated[memMgr]; !ok {
-				if err := memMgr.InvalidateUnsavable(ctx); err != nil {
-					return err
-				}
-				invalidated[memMgr] = struct{}{}
-			}
+		if err := invalidateMM(t.image.MemoryManager); err != nil {
+			return err
 		}
 		// I really wish we just had a sync.Map of all MMs...
-		if r, ok := t.runState.(*runExecveAfterSiblingExitStop); ok {
-			if err := r.image.MemoryManager.InvalidateUnsavable(ctx); err != nil {
+		if r, ok := t.runState.(*runExecveAfterSiblingExitStop); ok && r.image != nil {
+			if err := invalidateMM(r.image.MemoryManager); err != nil {
 				return err
 			}
 		}
@@ -1234,8 +1251,10 @@ func (k *Kernel) ExtractRootfsUpperLayer(ctx context.Context, r io.Reader, async
 		}
 		log.Infof("Memory files load took [%s].", time.Since(mfStart))
 	} else {
-		if err := asyncMFLoader.WaitMainMFStart(); err != nil {
-			return fmt.Errorf("main MF start failed: %w", err)
+		// The upper layer may store its data in a private MemoryFile, which
+		// must be loaded before TarUpperLayer reads it.
+		if err := asyncMFLoader.WaitMetadata(); err != nil {
+			return fmt.Errorf("failed to load MemoryFile metadata: %w", err)
 		}
 	}
 
@@ -2063,6 +2082,21 @@ func (k *Kernel) SendExternalSignalProcessGroup(pg *ProcessGroup, info *linux.Si
 		}
 	}
 	return firstErr
+}
+
+// HasNonExitingContainerTasks returns true if any task in the container
+// identified by cid has not yet begun exiting.
+//
+// +checklocksexclude:k.tasks.mu
+func (k *Kernel) HasNonExitingContainerTasks(cid string) bool {
+	k.tasks.mu.RLock()
+	defer k.tasks.mu.RUnlock()
+	for tg := range k.tasks.Root.tgids {
+		if tg.leader.ContainerID() == cid && tg.anyNonExitingTaskLocked() != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // SendContainerSignal sends the given signal to all processes inside the
