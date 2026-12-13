@@ -268,9 +268,9 @@ checkpoint at a specific, self-determined point (for example, after warming up a
 cache or finishing initialization) and for applications that need to react to
 being restored.
 
-This functionality is configured entirely through OCI runtime spec
+This functionality is configured through OCI runtime spec
 **annotations** and is exposed to the workload through files under
-`/proc/gvisor/`. No new `runsc` flags are involved.
+`/proc/gvisor/`.
 
 ### Enabling and Configuration
 

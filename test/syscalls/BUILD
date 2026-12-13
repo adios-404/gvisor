@@ -168,8 +168,6 @@ syscall_test(
 syscall_test(
     add_host_connector = True,
     add_hostinet = True,
-    # TODO(b/318948806): lisafs.BoundSocketFD is leaked.
-    leak_check = False,
     one_sandbox = False,
     # Takes too long to run with S/R.
     save = False,
@@ -182,8 +180,6 @@ syscall_test(
 syscall_test(
     add_host_uds = True,
     add_hostinet = True,
-    # TODO(b/318948806): lisafs.BoundSocketFD is leaked.
-    leak_check = False,
     one_sandbox = False,
     # Takes too long to run with S/R.
     save = False,
@@ -464,6 +460,10 @@ syscall_test(
 
 syscall_test(
     test = "//test/syscalls/linux:membarrier_test",
+)
+
+syscall_test(
+    test = "//test/syscalls/linux:memfd_test",
 )
 
 syscall_test(
@@ -898,6 +898,25 @@ syscall_test(
     save = False,
     shard_count = most_shards,
     test = "//test/syscalls/linux:socket_abstract_test",
+)
+
+syscall_test(
+    size = "large",
+    container = True,
+    # Takes too long to run with S/R.
+    save = False,
+    shard_count = more_shards,
+    test = "//test/syscalls/linux:socket_bind_to_device_distribution_test",
+)
+
+syscall_test(
+    container = True,
+    test = "//test/syscalls/linux:socket_bind_to_device_sequence_test",
+)
+
+syscall_test(
+    container = True,
+    test = "//test/syscalls/linux:socket_bind_to_device_test",
 )
 
 syscall_test(

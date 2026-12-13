@@ -96,27 +96,38 @@ crosstool = use_extension("//tools/bazeldefs:extensions/crosstool.bzl", "crossto
 use_repo(crosstool, "crosstool")
 
 ### Linux headers
-# Select current UAPI declarations independently of libc and test platforms.
+# BPF programs use these Linux UAPI headers even when another project builds
+# gVisor as a dependency.
 kernel_headers = use_extension("@llvm//kernel/extension:kernel_headers.bzl", "kernel_headers")
-kernel_headers.configure(default_version = "6.18")
 use_repo(kernel_headers, "kernel_headers")
+
+# In gVisor builds, targets without a kernel-version constraint use Linux 6.18
+# headers. A downstream root chooses its own default.
+root_kernel_headers = use_extension("@llvm//kernel/extension:kernel_headers.bzl", "kernel_headers", dev_dependency = True)
+root_kernel_headers.configure(default_version = "6.18")
 
 ### Repo rules
 http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
 
 http_archive(
     name = "libpluginstack",
-    build_file = "//external/tools/plugin-stack:plugin-stack.BUILD",
+    build_file = "//external/tools/plugin-stack:upstream/tldk/BUILD",
     patch_args = ["-p1"],
-    patches = ["//external/tools/plugin-stack:tldk-build.patch"],
+    patches = [
+        "//external/tools/plugin-stack:tldk-build.patch",
+        "//external/tools/plugin-stack:tldk-musl.patch",
+    ],
     sha256 = "00bc2824cbc3024c4e5514ebac7ecab6598dd60e444af9dfeece079bc5b96980",
     strip_prefix = "tldk-cec8ff773c2ee609a1fcbc389aecb4dbb4e3bb88",
     urls = ["https://github.com/alipay/tldk/archive/cec8ff773c2ee609a1fcbc389aecb4dbb4e3bb88.tar.gz"],
 )
 
+# TLDK's DPDK 18.11 patch adds virtio-user's fd and vhost_fd arguments for
+# the sandbox's packet socket and /dev/vhost-net. Port those arguments before
+# upgrading DPDK.
 http_archive(
     name = "plugin_dpdk",
-    build_file = "//external/tools/plugin-stack:dpdk.BUILD",
+    build_file = "//external/tools/plugin-stack:upstream/dpdk/BUILD",
     patch_args = ["-p1"],
     patches = [
         "@libpluginstack//:dpdk/dpdk-v18.11_patches/0001-ip_frag-fix-IPv6-when-MTU-sizes-not-aligned-to-8.patch",
@@ -125,6 +136,7 @@ http_archive(
         "@libpluginstack//:dpdk/dpdk-v18.11_patches/0004-TLDK-v2-compatible-with-tldk-working-as-plugin-stack.patch",
         "@libpluginstack//:dpdk/dpdk-v18.11_patches/0005-vfio-fix-use-after-free-with-multiprocess.patch",
         "//external/tools/plugin-stack:dpdk-build.patch",
+        "//external/tools/plugin-stack:dpdk-musl.patch",
     ],
     sha256 = "0026a9bc67f37f07969101bdf72fd5921169b4744f765118e5db57cace645bee",
     strip_prefix = "dpdk-18.11",
@@ -362,6 +374,20 @@ img_pull(
     tag = "18.4",
 )
 
+# The profiling DaemonSet runs GNU rm --one-file-system on a host mount.
+img_pull(
+    name = "profile_helper_ubuntu",
+    digest = "sha256:076e7bf82319619f28dd0aa9c02ab34b055ad37100395b4f49a2ffba04fb5e11",
+    layer_handling = "eager",
+    platforms = [
+        "linux/amd64",
+        "linux/arm64",
+    ],
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/ubuntu",
+    tag = "22.04",
+)
+
 # Select the platform manifest directly to preserve Docker's health check.
 # Both manifests belong to mysql/mysql-server:8.0.19's pinned index:
 # sha256:7cd104d6ff11f7e6a16087f88b1ce538bcb0126c048a60cd28632e7cf3dbe1b7
@@ -571,6 +597,7 @@ use_repo(
     "com_github_opencontainers_runtime_spec",
     "com_github_prometheus_client_model",
     "com_github_prometheus_common",
+    "com_github_rakyll_hey",
     "com_github_sirupsen_logrus",
     "com_github_spf13_pflag",
     "com_github_vishvananda_netlink",
@@ -649,38 +676,38 @@ go_deps.module(
 )
 go_deps.module(
     path = "golang.org/x/crypto",
-    sum = "h1:3ZVCjf8Ggz7zneR/EHRVx68Ctf+2pmIMP2UFhh9cC6M=",
-    version = "v0.57.0",
+    sum = "h1:xS2jhqYbzNrpvkWP2YTDf4TJwBy3ykR03i8vFDxEc7c=",
+    version = "v0.59.0",
 )
 go_deps.module(
     path = "golang.org/x/mod",
-    sum = "h1:qJmnOUb4YB+FsEuM3HcWucdZASCPGhsX6uljO6pog0c=",
-    version = "v0.41.0",
+    sum = "h1:MFuq5J6s35W9D3IjkwyWc9vHh0nENOrt5K8Iof4ofmg=",
+    version = "v0.43.0",
 )
 go_deps.module(
     path = "golang.org/x/sync",
-    sum = "h1:KameEIfc1IkluZyXWLn39Wd4tURc6GbCiISGiZm2bQk=",
-    version = "v0.23.0",
+    sum = "h1:dJnifr0nMV8/SBnBvdo4eSGGnrc3O4FFx6IqvtLcmRs=",
+    version = "v0.25.0",
 )
 go_deps.module(
     path = "golang.org/x/sys",
-    sum = "h1:bbX/i/6MgT9BVLM9RT1thmxL04yeTAhbEz4SyadbXoo=",
-    version = "v0.48.0",
+    sum = "h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=",
+    version = "v0.50.0",
 )
 go_deps.module(
     path = "golang.org/x/tools",
-    sum = "h1:k4Xc/1Om9jwkBJBo4NVLMSARBoWtK10mx+W5BnXCeAI=",
-    version = "v0.51.0",
+    sum = "h1:T3bIVp3zjHG9/aEiFk6BXxFh5/Vcbk7JA5hRq1cG8IU=",
+    version = "v0.53.0",
 )
 go_deps.module(
     path = "golang.org/x/term",
-    sum = "h1:3+OXuTbaKDgwk8jTi3aSLHRlmWqHEUDUtxnbFigO4YE=",
-    version = "v0.46.0",
+    sum = "h1:G6UU1eiSB8nl3DzeUGt7Mg+2SctI8tPS6Z5/mBt6cOk=",
+    version = "v0.48.0",
 )
 go_deps.module(
     path = "golang.org/x/net",
-    sum = "h1:79p50tfZlm0J9YfoDsSi639qSXNGVwEzOPLCxM2FsYU=",
-    version = "v0.60.0",
+    sum = "h1:HCoTmNh9EpD1PpK8gBNFY4gcTY4N+KQEO8ylfIKqFJ0=",
+    version = "v0.63.0",
 )
 go_deps.module(
     path = "github.com/google/go-cmp",
@@ -744,8 +771,8 @@ go_deps.module(
 )
 go_deps.module(
     path = "honnef.co/go/tools",
-    sum = "h1:4bH5o3b5ZULQ4UrBmP+63W9r7qIkqJClEA9ko5YKx+I=",
-    version = "v0.5.1",
+    sum = "h1:+jPbCzuYxYrcoOvCecYUFDj+XJQRmzIhJmlbpps21Zk=",
+    version = "v0.8.2",
 )
 go_deps.module(
     path = "cloud.google.com/go",
@@ -1024,13 +1051,29 @@ go_deps.module(
 )
 go_deps.module(
     path = "golang.org/x/telemetry",
-    sum = "h1:DftxASHKl6JolFPqoN+2WrFO53JvkHwRXvFqf8gsivA=",
-    version = "v0.0.0-20260924152758-ed294f943157",
+    sum = "h1:juaHO1dWannznOvpnfdTIjkqPDBsG9OcdkOBTBlcUCA=",
+    version = "v0.0.0-20261116191925-e77a43154acb",
 )
 go_deps.module(
     path = "golang.org/x/xerrors",
     sum = "h1:H2TDz8ibqkAF6YGhCdN3jS9O0/s90v0rJh3X/OLHEUk=",
     version = "v0.0.0-20220907171357-04be3eba64a2",
+)
+
+# HTTP benchmark client; its source is not imported by gVisor's Go packages.
+go_deps.module(
+    path = "github.com/rakyll/hey",
+    sum = "h1:oc3QhpT8ETXcr5xIE2xgWYNSNA/Z52XA20ku9hWCchY=",
+    version = "v0.1.5",
+)
+go_deps.gazelle_override(
+    directives = [
+        "gazelle:go_naming_convention go_default_library",
+        # In Hey's generated BUILD file, @@// points to the gVisor workspace.
+        # buildifier: disable=canonical-repository
+        "gazelle:go_visibility @@//images/benchmarks/hey:__pkg__",
+    ],
+    path = "github.com/rakyll/hey",
 )
 go_deps.module_override(
     patch_strip = 1,

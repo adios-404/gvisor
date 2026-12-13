@@ -16,6 +16,7 @@ package boot
 
 import (
 	"fmt"
+	"io"
 	"math"
 	"math/rand"
 	"net"
@@ -23,6 +24,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -30,6 +32,7 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cleanup"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/control/server"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/fd"
@@ -37,9 +40,13 @@ import (
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/control"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/gofer"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/seccheck"
+	pb "gvisor.dev/gvisor/pkg/sentry/seccheck/points/points_go_proto"
+	"gvisor.dev/gvisor/pkg/sentry/state"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/test/capabilitytest"
@@ -386,13 +393,14 @@ func TestHostnetWithRawSockets(t *testing.T) {
 
 	// Creating loader should fail.
 	l, err := New(Args{
-		ID:              "should-fail",
-		Spec:            testSpec(),
-		Conf:            conf,
-		DevGoferFD:      -1,
-		PodInitConfigFD: -1,
-		ExecFD:          -1,
-		CPUDMALatencyFD: -1,
+		ID:               "should-fail",
+		Spec:             testSpec(),
+		Conf:             conf,
+		DevGoferFD:       -1,
+		PodInitConfigFD:  -1,
+		ExecFD:           -1,
+		RootfsUpperTarFD: -1,
+		CPUDMALatencyFD:  -1,
 	})
 	if err == nil {
 		l.Destroy()
@@ -2826,4 +2834,548 @@ func TestGoferMonitorKillsRunningContainer(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("running container did not exit after gofer disconnect")
 	}
+}
+
+func TestSignalAllProcessesDoesNotPauseKernel(t *testing.T) {
+	spec := testSpec()
+	spec.Process.Args = []string{"/bin/sleep", "60"}
+	l, cleanup, err := createLoader(testConfig(), spec)
+	if err != nil {
+		t.Fatalf("createLoader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		<-l.ctrl.manager.startResultChan
+		wg.Done()
+	}()
+	if err := l.Run(); err != nil {
+		t.Fatalf("l.Run: %v", err)
+	}
+	wg.Wait()
+
+	tg, err := l.threadGroupFromID(execID{cid: "foo"})
+	if err != nil {
+		t.Fatalf("threadGroupFromID: %v", err)
+	}
+
+	// Queue an AIO goroutine that stays blocked so Kernel.Pause() would hang on
+	// aioGoroutines.Wait(). signalAllProcesses must still succeed and kill the
+	// container without pausing the kernel.
+	aioStarted := make(chan struct{})
+	unblockAIO := make(chan struct{})
+	defer close(unblockAIO)
+
+	tg.Leader().QueueAIO(func(context.Context) {
+		close(aioStarted)
+		<-unblockAIO
+	})
+	<-aioStarted
+
+	sigErr := make(chan error, 1)
+	go func() {
+		sigErr <- l.signalAllProcesses("foo", int32(linux.SIGKILL))
+	}()
+	select {
+	case err := <-sigErr:
+		if err != nil {
+			t.Fatalf("signalAllProcesses(SIGKILL): %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("signalAllProcesses blocked while an AIO goroutine prevented Kernel.Pause")
+	}
+
+	if l.k.IsPaused() {
+		t.Fatal("kernel is paused after signalAllProcesses")
+	}
+
+	done := make(chan linux.WaitStatus, 1)
+	go func() {
+		done <- l.WaitExit()
+	}()
+	select {
+	case status := <-done:
+		if !status.Signaled() || status.TerminationSignal() != linux.SIGKILL {
+			t.Fatalf("WaitExit() = %s, want SIGKILL", status)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("container did not exit after signalAllProcesses(SIGKILL)")
+	}
+}
+
+type cloneBlockingSink struct {
+	seccheck.SinkDefaults
+	once        sync.Once
+	cloned      chan kernel.ThreadID
+	release     chan struct{}
+	releaseOnce sync.Once
+}
+
+func (*cloneBlockingSink) Name() string { return "clone-blocking-test-sink" }
+
+func (s *cloneBlockingSink) unblock() {
+	s.releaseOnce.Do(func() { close(s.release) })
+}
+
+func (s *cloneBlockingSink) Clone(_ context.Context, _ seccheck.FieldSet, info *pb.CloneInfo) error {
+	if info.Flags&linux.CLONE_THREAD != 0 {
+		return nil
+	}
+	s.once.Do(func() {
+		s.cloned <- kernel.ThreadID(info.CreatedThreadGroupId)
+		<-s.release
+	})
+	return nil
+}
+
+func TestCloneHoldsLiveGoroutinesUntilStart(t *testing.T) {
+	if err := seccheck.Create(&seccheck.SessionConfig{Name: seccheck.DefaultSessionName}, true); err != nil {
+		t.Fatalf("seccheck.Create: %v", err)
+	}
+	defer func() {
+		_ = seccheck.Delete(seccheck.DefaultSessionName)
+	}()
+
+	sink := &cloneBlockingSink{
+		cloned:  make(chan kernel.ThreadID, 1),
+		release: make(chan struct{}),
+	}
+	seccheck.Global.AppendSink(sink, []seccheck.PointReq{{Pt: seccheck.PointClone}})
+
+	spec := testSpec()
+	// Use a compound command so /bin/sh forks /bin/sleep instead of exec'ing it.
+	spec.Process.Args = []string{"/bin/sh", "-c", "/bin/sleep 60; :"}
+	l, cleanup, err := createLoader(testConfig(), spec)
+	if err != nil {
+		t.Fatalf("createLoader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		<-l.ctrl.manager.startResultChan
+		wg.Done()
+	}()
+	if err := l.Run(); err != nil {
+		sink.unblock()
+		t.Fatalf("l.Run: %v", err)
+	}
+	// Ensure all guest tasks exit before cleanup() closes the gofer and
+	// l.Destroy() tears down kernel state, including on early t.Fatal.
+	defer func() {
+		sink.unblock()
+		_ = l.signalAllProcesses("foo", int32(linux.SIGKILL))
+		l.k.WaitExited()
+	}()
+	wg.Wait()
+
+	var childTGID kernel.ThreadID
+	select {
+	case childTGID = <-sink.cloned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for PointClone")
+	}
+
+	childTG := l.k.TaskSet().Root.ThreadGroupWithID(childTGID)
+	if childTG == nil {
+		t.Fatalf("ThreadGroupWithID(%d) = nil", childTGID)
+	}
+
+	waitDone := make(chan struct{})
+	go func() {
+		childTG.WaitExited()
+		close(waitDone)
+	}()
+
+	// While Task.Clone is paused in PointClone (after NewTask publication,
+	// before deferred nt.Start), WaitExited must stay blocked.
+	select {
+	case <-waitDone:
+		t.Fatal("childTG.WaitExited() returned before cloned child started")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Release Task.Clone. Deferred nt.Start must acquire the child's own
+	// liveGoroutines count before Clone's deferred Done() runs, so WaitExited
+	// stays blocked while /bin/sleep 60 is running.
+	sink.unblock()
+	deadline := time.Now().Add(5 * time.Second)
+	for childTG.Leader().GoroutineID() == 0 {
+		select {
+		case <-waitDone:
+			t.Fatal("childTG.WaitExited() returned while cloned child was starting")
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for cloned child goroutine to start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case <-waitDone:
+		t.Fatal("childTG.WaitExited() returned while cloned child was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Killing the container must allow WaitExited to complete (verifying the
+	// temporary liveGoroutines count was released).
+	if err := l.signalAllProcesses("foo", int32(linux.SIGKILL)); err != nil {
+		t.Fatalf("signalAllProcesses(SIGKILL): %v", err)
+	}
+	select {
+	case <-waitDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("childTG.WaitExited() did not return after SIGKILL")
+	}
+}
+
+// startTestResumeOp installs an active test resumeOp on l.
+func startTestResumeOp(l *Loader) *resumeOp {
+	op := &resumeOp{done: make(chan struct{})}
+	l.mu.Lock()
+	l.resumeOp = op
+	l.mu.Unlock()
+	return op
+}
+
+// TestWaitResumeBlocksUntilFinished checks wait ordering and error replay.
+func TestWaitResumeBlocksUntilFinished(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &Loader{}
+		if err := l.waitResume(); err != nil {
+			t.Fatalf("waitResume() before start = %v, want nil", err)
+		}
+
+		// Start an active op and block a waiter on it.
+		op := startTestResumeOp(l)
+		waitErr := make(chan error, 1)
+		go func() {
+			waitErr <- l.waitResume()
+		}()
+		synctest.Wait()
+		select {
+		case err := <-waitErr:
+			t.Fatalf("waitResume() returned before finish: %v", err)
+		default:
+		}
+
+		// Complete the op with an error and verify both waiter and replay see it.
+		wantErr := fmt.Errorf("resume failed")
+		op.finish(wantErr)
+
+		if err := <-waitErr; err != wantErr {
+			t.Fatalf("waitResume() while running = %v, want %v", err, wantErr)
+		}
+		if err := l.waitResume(); err != wantErr {
+			t.Fatalf("waitResume() after completion = %v, want %v", err, wantErr)
+		}
+	})
+}
+
+// TestWaitResumeBindsToArrivalAttempt keeps A's waiter isolated from B.
+func TestWaitResumeBindsToArrivalAttempt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &Loader{}
+		opA := startTestResumeOp(l)
+
+		// Start A's waiter and checkpoint B while checkpoint A is active.
+		waitA := make(chan error, 1)
+		go func() {
+			waitA <- l.waitResume()
+		}()
+		waitB := make(chan error, 1)
+		go func() {
+			waitB <- l.waitResumeForSave()
+		}()
+		synctest.Wait()
+		select {
+		case err := <-waitA:
+			t.Fatalf("waitResume() returned before A finished: %v", err)
+		case err := <-waitB:
+			t.Fatalf("waitResumeForSave() returned before A finished: %v", err)
+		default:
+		}
+
+		// Finish A and install an already failed B under l.mu atomically.
+		errB := fmt.Errorf("resume B failed")
+		opB := &resumeOp{done: make(chan struct{})}
+		opB.finish(errB)
+		l.mu.Lock()
+		opA.finish(nil /* err */)
+		l.resumeOp = opB
+		l.mu.Unlock()
+
+		// A's waiter must receive A's nil result, while new waiters see B's error.
+		if err := <-waitB; err != nil {
+			t.Fatalf("waitResumeForSave(B) = %v, want nil", err)
+		}
+		if err := <-waitA; err != nil {
+			t.Fatalf("waitResume(A) = %v, want nil", err)
+		}
+		if err := l.waitResume(); err != errB {
+			t.Fatalf("waitResume(B) = %v, want %v", err, errB)
+		}
+	})
+}
+
+// TestWaitResumeDestroyKeepsPriorError keeps prior errors on destroy.
+func TestWaitResumeDestroyKeepsPriorError(t *testing.T) {
+	l := &Loader{}
+	op := startTestResumeOp(l)
+	wantErr := fmt.Errorf("resume failed")
+	op.finish(wantErr)
+
+	l.mu.Lock()
+	l.resumeDisabled = true
+	l.mu.Unlock()
+	if err := l.waitResume(); err != wantErr {
+		t.Fatalf("waitResume() = %v, want %v", err, wantErr)
+	}
+	if err := l.waitResumeForSave(); err != wantErr {
+		t.Fatalf("waitResumeForSave() = %v, want %v", err, wantErr)
+	}
+}
+
+// TestWaitResumeDestroyWhenNoResumes rejects new saves after destroy.
+func TestWaitResumeDestroyWhenNoResumes(t *testing.T) {
+	l := &Loader{}
+	l.mu.Lock()
+	l.resumeDisabled = true
+	l.mu.Unlock()
+	if err := l.waitResume(); err != nil {
+		t.Fatalf("waitResume() = %v, want nil", err)
+	}
+	if err := l.waitResumeForSave(); err != errLoaderDestroyed {
+		t.Fatalf("waitResumeForSave() = %v, want %v", err, errLoaderDestroyed)
+	}
+	l.saveMu.Lock()
+	err := l.startAsyncResume()
+	l.saveMu.Unlock()
+	if err != errLoaderDestroyed {
+		t.Fatalf("startAsyncResume() = %v, want %v", err, errLoaderDestroyed)
+	}
+}
+
+// TestWaitResumeForSaveDestroyedWhileWaiting rejects save on destroy.
+func TestWaitResumeForSaveDestroyedWhileWaiting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &Loader{}
+		op := startTestResumeOp(l)
+
+		// Block a queued save on the active resume op.
+		waitErr := make(chan error, 1)
+		go func() {
+			waitErr <- l.waitResumeForSave()
+		}()
+		synctest.Wait()
+		select {
+		case err := <-waitErr:
+			t.Fatalf("waitResumeForSave() returned before finish: %v", err)
+		default:
+		}
+
+		// Simulate Destroy while save is queued, then finish op with nil.
+		l.mu.Lock()
+		l.resumeDisabled = true
+		l.mu.Unlock()
+		op.finish(nil /* err */)
+
+		if err := <-waitErr; err != errLoaderDestroyed {
+			t.Fatalf("waitResumeForSave() = %v, want %v", err, errLoaderDestroyed)
+		}
+	})
+}
+
+// startTestLoader boots a minimal Loader with no root container.
+func startTestLoader(t *testing.T) (*Loader, func()) {
+	t.Helper()
+	log.SetLevel(log.Warning)
+	t.Cleanup(func() { log.SetLevel(log.Debug) })
+
+	conf := testConfig()
+	sock := fmt.Sprintf("\x00loader-test.%010d", rand.Int())
+	fd, err := server.CreateSocket(sock)
+	if err != nil {
+		t.Fatalf("CreateSocket: %v", err)
+	}
+	l, err := New(Args{
+		ID:               "foo",
+		Spec:             &specs.Spec{},
+		Conf:             conf,
+		ControllerFD:     fd,
+		DevGoferFD:       -1,
+		NumCPU:           2,
+		PodInitConfigFD:  -1,
+		ExecFD:           -1,
+		ProcSelfFD:       procSelfFD,
+		RootfsUpperTarFD: -1,
+		CPUDMALatencyFD:  -1,
+		NoRootContainer:  true,
+	})
+	if err != nil {
+		unix.Close(fd)
+		t.Fatalf("New: %v", err)
+	}
+	go func() { <-l.ctrl.manager.startResultChan }()
+	if err := l.Run(); err != nil {
+		l.Destroy()
+		t.Fatalf("Run: %v", err)
+	}
+	return l, func() {
+		l.noRootContainer.stop()
+		l.WaitExit()
+		l.Destroy()
+	}
+}
+
+// TestResumeCheckpointGenRace checks CheckpointGen across saves.
+func TestResumeCheckpointGenRace(t *testing.T) {
+	l, stop := startTestLoader(t)
+	defer stop()
+
+	const iterations = 40
+	for i := 0; i < iterations; i++ {
+		saveOpts := state.SaveOpts{Resume: true, Destination: io.Discard}
+		err := l.saveWithOpts(&saveOpts, &controlapi.SaveRestoreExecOpts{})
+		_ = saveOpts.Close()
+		if err != nil {
+			t.Fatalf("save %d failed: %v", i, err)
+		}
+	}
+	if err := l.waitResume(); err != nil {
+		t.Fatalf("waitResume() = %v, want nil", err)
+	}
+	if got := l.k.CheckpointGen().Count; got != iterations {
+		t.Fatalf("CheckpointGen().Count = %d, want %d", got, iterations)
+	}
+}
+
+// TestSaveWithOptsAfterRestoreFailed checks saves fail after restore errors.
+func TestSaveWithOptsAfterRestoreFailed(t *testing.T) {
+	l, stop := startTestLoader(t)
+	defer stop()
+
+	wantErr := fmt.Errorf("restore failed")
+	l.mu.Lock()
+	l.state = restoreFailed
+	l.restoreErr = wantErr
+	l.mu.Unlock()
+
+	saveOpts := state.SaveOpts{Resume: true, Destination: io.Discard}
+	err := l.saveWithOpts(&saveOpts, &controlapi.SaveRestoreExecOpts{})
+	_ = saveOpts.Close()
+	if err != wantErr {
+		t.Fatalf("early restoreFailed saveWithOpts() = %v, want %v", err, wantErr)
+	}
+
+	// Simulate mid-restore failure with an uninitialized Kernel.
+	origK := l.k
+	l.k = &kernel.Kernel{Platform: origK.Platform}
+	defer func() { l.k = origK }()
+
+	saveOpts = state.SaveOpts{Resume: true, Destination: io.Discard}
+	err = l.saveWithOpts(&saveOpts, &controlapi.SaveRestoreExecOpts{})
+	_ = saveOpts.Close()
+	if err != wantErr {
+		t.Fatalf("mid-restoreFailed saveWithOpts() = %v, want %v", err, wantErr)
+	}
+}
+
+// testCtrlStopper signals when the control server begins stopping.
+type testCtrlStopper struct {
+	stopped chan struct{}
+}
+
+// Stop implements urpc.Stopper.
+func (s *testCtrlStopper) Stop() {
+	close(s.stopped)
+}
+
+// TestSaveWithOptsRestoringUnstartedFailsFast checks restoringUnstarted fails.
+func TestSaveWithOptsRestoringUnstartedFailsFast(t *testing.T) {
+	l, stop := startTestLoader(t)
+	defer stop()
+
+	l.mu.Lock()
+	l.state = restoringUnstarted
+	l.mu.Unlock()
+
+	saveOpts := state.SaveOpts{Resume: true, Destination: io.Discard}
+	err := l.saveWithOpts(&saveOpts, &controlapi.SaveRestoreExecOpts{})
+	_ = saveOpts.Close()
+	if err == nil || !strings.Contains(err.Error(), "cannot checkpoint sandbox in state restoringUnstarted") {
+		t.Fatalf("saveWithOpts() = %v, want restoringUnstarted state error", err)
+	}
+}
+
+// TestDestroyWaitsForResumeAndKeepsError checks Destroy waits for resume.
+func TestDestroyWaitsForResumeAndKeepsError(t *testing.T) {
+	l, _ := startTestLoader(t)
+
+	// Stop the loader's tasks before Destroy runs k.Release().
+	l.noRootContainer.stop()
+	l.WaitExit()
+
+	// Simulate an active background resume. Only Destroy receives from
+	// op.done, so a send on it completes only while Destroy waits for it.
+	wantErr := fmt.Errorf("resume failed")
+	op := startTestResumeOp(l)
+	op.err = wantErr
+
+	// Observe ctrl.stop() running before Destroy waits for the resume.
+	ctrlStopped := make(chan struct{})
+	l.ctrl.srv.Register(&testCtrlStopper{stopped: ctrlStopped})
+
+	destroyDone := make(chan struct{})
+	go func() {
+		l.Destroy()
+		close(destroyDone)
+	}()
+	<-ctrlStopped
+
+	select {
+	case op.done <- struct{}{}:
+	case <-destroyDone:
+		t.Fatal("Destroy() returned before background resume exited")
+	}
+	<-destroyDone
+
+	// Destroy keeps the resume error.
+	close(op.done)
+	if got := l.waitResume(); got != wantErr {
+		t.Fatalf("waitResume() after Destroy = %v, want %v", got, wantErr)
+	}
+}
+
+// TestWaitRestoreIfInProgressBlocksOnRestoringStarted checks restore wait.
+func TestWaitRestoreIfInProgressBlocksOnRestoringStarted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &Loader{state: restoringStarted}
+		l.restoreDone = sync.NewCond(&l.mu)
+		// Skip background heap release goroutine since l.k is nil in this unit test.
+		l.startupHeapReleasePending.Store(true)
+		cm := &containerManager{l: l}
+
+		waitErr := make(chan error, 1)
+		go func() {
+			waitErr <- l.waitRestoreIfInProgress()
+		}()
+		synctest.Wait()
+		select {
+		case err := <-waitErr:
+			t.Fatalf("waitRestoreIfInProgress() returned before restore done: %v", err)
+		default:
+		}
+
+		// Completing restore wakes the waiter with nil.
+		cm.onRestoreDone(sentryapi.Savings{})
+		if err := <-waitErr; err != nil {
+			t.Fatalf("waitRestoreIfInProgress() = %v, want nil", err)
+		}
+	})
 }
