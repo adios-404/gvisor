@@ -20,7 +20,6 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
-	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 	"gvisor.dev/gvisor/pkg/tcpip/link/fdbased"
 )
 
@@ -339,28 +338,6 @@ func controlServerFilters(fd uint32) seccomp.SyscallRules {
 			seccomp.AnyValue{},
 			seccomp.AnyValue{},
 			seccomp.EqualTo(0), /* flags */
-		},
-	})
-}
-
-// checkpointAIOFilters contains the Linux AIO syscalls of checkpoint writes
-// to an `O_DIRECT` file.
-func checkpointAIOFilters() seccomp.SyscallRules {
-	return seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
-		unix.SYS_IO_SETUP: seccomp.PerArg{
-			seccomp.EqualTo(stateio.PagesFileFDDefaultMaxWrites), /* nr_events */
-		},
-		unix.SYS_IO_DESTROY: seccomp.MatchAll{},
-		unix.SYS_IO_GETEVENTS: seccomp.PerArg{
-			seccomp.AnyValue{}, /* ctx_id */
-			seccomp.AnyValue{}, /* min_nr */
-			seccomp.EqualTo(stateio.PagesFileFDDefaultMaxWrites), /* nr */
-			seccomp.AnyValue{}, /* events */
-			seccomp.EqualTo(0), /* timeout */
-		},
-		unix.SYS_IO_SUBMIT: seccomp.PerArg{
-			seccomp.AnyValue{}, /* ctx_id */
-			seccomp.LessThanOrEqual(stateio.PagesFileFDDefaultMaxWrites), /* nr */
 		},
 	})
 }

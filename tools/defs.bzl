@@ -282,10 +282,7 @@ def go_library(name, srcs, deps = [], imports = [], stateify = True, force_add_s
             suffix = "s" if rule_base.endswith("_asm") else "go"
             nogo_facts_render(
                 name = rule_base + "_render",
-                srcs = all_srcs,
-                deps = all_deps,
                 output = rule_base + "_impl." + suffix,
-                format = suffix == "go",
                 template = select_arch(**arch_dict),
             )
             if len(arch_dict) == 1 and "default" in arch_dict:

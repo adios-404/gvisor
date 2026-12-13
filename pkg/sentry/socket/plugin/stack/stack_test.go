@@ -21,6 +21,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
+	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 )
@@ -115,6 +116,11 @@ func TestEmptyState(t *testing.T) {
 	s.Restore()
 	s.RestoreCleanupEndpoints(nil)
 
+	for _, protocol := range []tcpip.NetworkProtocolNumber{ipv4.ProtocolNumber, ipv6.ProtocolNumber} {
+		if s.Forwarding(protocol) {
+			t.Errorf("Forwarding(%d) = true, want false", protocol)
+		}
+	}
 	if s.IPv6KeepAddrOnDown() {
 		t.Errorf("IPv6KeepAddrOnDown() = true, want false")
 	}
