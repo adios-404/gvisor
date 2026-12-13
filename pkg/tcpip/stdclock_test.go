@@ -15,11 +15,8 @@
 package tcpip
 
 import (
-	"bytes"
 	"testing"
 	"time"
-
-	"gvisor.dev/gvisor/pkg/state"
 )
 
 func TestStdClockResolution(t *testing.T) {
@@ -65,30 +62,5 @@ func TestStdClockKeepsTime(t *testing.T) {
 	const slack = 40 * time.Millisecond
 	if elapsed, wall := end.Sub(start), wallAfter.Sub(wallBefore); elapsed < 500*time.Millisecond-slack || elapsed > wall+slack {
 		t.Errorf("NowMonotonic advanced %v during a 500ms sleep that took %v by time.Now", elapsed, wall)
-	}
-}
-
-func TestStdClockRestore(t *testing.T) {
-	clock := NewStdClock().(*stdClock)
-	// Make the clock an hour old, so that the test fails if saving does not
-	// take a reading or the restored clock does not resume from it.
-	clock.baseTime = clock.baseTime.Add(-time.Hour)
-	clock.baseCounter -= time.Hour
-	start := time.Now()
-	before := clock.NowMonotonic()
-	var b bytes.Buffer
-	if _, err := state.Save(t.Context(), &b, clock); err != nil {
-		t.Fatal(err)
-	}
-	var restored stdClock
-	if _, err := state.Load(t.Context(), &b, &restored); err != nil {
-		t.Fatal(err)
-	}
-	// The restored clock cannot have advanced by more than the time spent
-	// saving and loading it. time.Since can be a 15.6 ms timer tick short on
-	// Windows.
-	got := restored.NowMonotonic().Sub(before)
-	if maxElapsed := time.Since(start) + 20*time.Millisecond; got < 0 || got > maxElapsed {
-		t.Errorf("restored clock advanced %v, want [0, %v]", got, maxElapsed)
 	}
 }

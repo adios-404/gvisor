@@ -101,7 +101,11 @@ func TestAddressMatchingPrefix(t *testing.T) {
 
 func TestSaveStdClock(t *testing.T) {
 	start := time.Now()
-	clock := &stdClock{baseTime: start.Add(-time.Hour)}
+	// Make the clock an hour old, so that the test fails if saving does not
+	// take a reading or the restored clock does not resume from it.
+	clock := NewStdClock().(*stdClock)
+	clock.baseTime = clock.baseTime.Add(-time.Hour)
+	clock.baseCounter -= time.Hour
 	before := clock.NowMonotonic()
 	var b bytes.Buffer
 	if _, err := state.Save(t.Context(), &b, clock); err != nil {
@@ -119,9 +123,10 @@ func TestSaveStdClock(t *testing.T) {
 		{"restored", &restored},
 	} {
 		// Neither clock can have advanced by more than the time spent
-		// saving and restoring it.
+		// saving and restoring it. Before Go 1.28, time.Since only moves at
+		// the system timer tick on Windows, so allow one 15.6 ms tick.
 		got := tc.clock.NowMonotonic().Sub(before)
-		if maxElapsed := time.Since(start); got < 0 || got > maxElapsed {
+		if maxElapsed := time.Since(start) + 20*time.Millisecond; got < 0 || got > maxElapsed {
 			t.Errorf("%s clock advanced %s, want [0, %s]", tc.name, got, maxElapsed)
 		}
 	}
