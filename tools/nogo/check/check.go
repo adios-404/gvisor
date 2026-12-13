@@ -834,36 +834,6 @@ func (i *importer) allFactsAndFindings() (FindingSet, *facts.Bundle) {
 	return findings, allFacts
 }
 
-// TemplateFuncs runs all analyzers necessary for template generation, and
-// returns a funcmap for template rendering.
-//
-// Look at facts.ResolveFuncs for a list of supported functions.
-func TemplateFuncs(path string, srcs []string) (map[string]any, any, error) {
-	i := &importer{
-		fset:      token.NewFileSet(),
-		cache:     make(map[string]*importerEntry),
-		imports:   make(map[string]*types.Package),
-		analyzers: renderAnalyzers,
-	}
-
-	// See comment on internalPackages.
-	if err := i.hardImportPackages(internalPackages); err != nil {
-		return nil, nil, err
-	}
-
-	pkg, _, localFacts, err := i.checkPackage(path, srcs)
-	if err != nil {
-		return nil, nil, err
-	}
-	// checkPackage joined all analyzers; this private importer is quiescent.
-	_, allFacts := i.allFactsAndFindings() // +checklocksignore
-	funcMap, err := facts.ResolveFuncs(pkg, localFacts, allFacts)
-	if err != nil {
-		return nil, nil, err
-	}
-	return funcMap, pkg, nil
-}
-
 // FindRoots finds a package roots.
 func FindRoots(srcs []string, srcRootRegex string) ([]string, error) {
 	if srcRootRegex == "" {

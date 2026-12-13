@@ -2585,6 +2585,55 @@ TEST_F(OverlayXattrTest, RemovexattrCopiesUp) {
               SyscallFailsWithErrno(ENODATA));
 }
 
+// Overlay forwards allocated st_blocks for both lower-only and upper-created
+// tmpfs files.
+TEST_F(OverlayOnTmpfsTest, SparseBlocks) {
+  const std::string lower_file = LowerPath("sparse");
+  {
+    const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(
+        Open(lower_file, O_RDWR | O_CREAT | O_EXCL, 0644));
+    ASSERT_THAT(ftruncate(fd.get(), 6 * kPageSize), SyscallSucceeds());
+    struct stat st;
+    ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+    SKIP_IF(!IsRunningOnGvisor() &&
+            st.st_blksize != static_cast<blksize_t>(kPageSize));
+    const char kL = 'L';
+    const char kM = 'M';
+    ASSERT_THAT(pwrite(fd.get(), &kL, 1, kPageSize),
+                SyscallSucceedsWithValue(1));
+    ASSERT_THAT(pwrite(fd.get(), &kM, 1, 4 * kPageSize),
+                SyscallSucceedsWithValue(1));
+  }
+
+  ASSERT_NO_ERRNO(MountOverlay());
+  const blkcnt_t kBlocksPerPage = kPageSize / 512;
+
+  // Lower-only read-only open.
+  {
+    const FileDescriptor fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(MergedPath("sparse"), O_RDONLY));
+    struct stat st;
+    ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_blocks, 2 * kBlocksPerPage);
+  }
+
+  // Upper-only sparse file created through merged mount.
+  {
+    const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(
+        Open(MergedPath("upper_sparse"), O_RDWR | O_CREAT | O_EXCL, 0644));
+    ASSERT_THAT(ftruncate(fd.get(), 6 * kPageSize), SyscallSucceeds());
+    struct stat st;
+    ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+    SKIP_IF(!IsRunningOnGvisor() &&
+            st.st_blksize != static_cast<blksize_t>(kPageSize));
+    const char kU = 'U';
+    ASSERT_THAT(pwrite(fd.get(), &kU, 1, 2 * kPageSize),
+                SyscallSucceedsWithValue(1));
+    ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_blocks, kBlocksPerPage);
+  }
+}
+
 }  // namespace
 
 }  // namespace testing

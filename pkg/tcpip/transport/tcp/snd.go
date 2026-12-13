@@ -145,13 +145,13 @@ type sender struct {
 	// for zero receive window.
 	//
 	// +checklocks:ep.mu
-	zeroWindowProbing bool `state:"nosave"`
+	zeroWindowProbing bool
 
 	// unackZeroWindowProbes is the number of unacknowledged zero
 	// window probes.
 	//
 	// +checklocks:ep.mu
-	unackZeroWindowProbes uint32 `state:"nosave"`
+	unackZeroWindowProbes uint32
 
 	// zeroWindowProbeInterval is the interval to the next zero window probe,
 	// or zero before the first probe sent with no data in flight.

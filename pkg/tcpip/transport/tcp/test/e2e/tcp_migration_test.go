@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checker"
+	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/network/arp"
@@ -628,5 +629,249 @@ func TestSaveAfterRestoreWithReplaceConfig(t *testing.T) {
 	}
 	if got := restoredStack2.CheckLocalAddress(preservedNICID, header.IPv6ProtocolNumber, preservedIPv6Addr.Addr()); got != preservedNICID {
 		t.Fatalf("restoredStack2.CheckLocalAddress(IPv6) = %d, want %d", got, preservedNICID)
+	}
+}
+
+// TestRestoreRetransmitTimer checks that a restored connection sends the
+// segments that its retransmission timer schedules, and that an idle
+// connection sends none.
+func TestRestoreRetransmitTimer(t *testing.T) {
+	// outcome is what the endpoint does one RTO after restore.
+	type outcome int
+	const (
+		sendsNothing outcome = iota
+		sendsSegment
+		timesOut
+	)
+	data := []byte{1, 2, 3}
+	for _, tc := range []struct {
+		name   string
+		rcvWnd seqnum.Size
+		data   []byte
+		// shutdown is set if the endpoint shuts down its write side before
+		// save.
+		shutdown bool
+		// maxRetries, if set, is the number of unanswered zero-window
+		// probes after which the endpoint gives up.
+		maxRetries int
+		// expireBeforeSave is set if the timer fires once before save, so
+		// that it is backed off at save.
+		expireBeforeSave bool
+		want             outcome
+		// wantSeq is the sequence number of the segment that the endpoint
+		// sends, relative to its initial sequence number.
+		wantSeq        seqnum.Size
+		wantPayloadLen int
+		// wantFlags are the flags of that segment, other than PSH.
+		wantFlags header.TCPFlags
+		// reopenWindow is set if the peer opens its window after that
+		// segment, which must make the endpoint send its queued data.
+		reopenWindow bool
+	}{
+		{
+			name:           "Retransmit",
+			rcvWnd:         30000,
+			data:           data,
+			want:           sendsSegment,
+			wantSeq:        1,
+			wantPayloadLen: len(data),
+			wantFlags:      header.TCPFlagAck,
+		},
+		{
+			name:      "RetransmitFIN",
+			rcvWnd:    30000,
+			shutdown:  true,
+			want:      sendsSegment,
+			wantSeq:   1,
+			wantFlags: header.TCPFlagAck | header.TCPFlagFin,
+		},
+		{
+			// A zero-window probe sends one byte at the last acknowledged
+			// sequence number.
+			name:           "ZeroWindowProbe",
+			rcvWnd:         0,
+			data:           data,
+			want:           sendsSegment,
+			wantSeq:        0,
+			wantPayloadLen: 1,
+			wantFlags:      header.TCPFlagAck,
+		},
+		{
+			name:             "RetransmitBackedOff",
+			rcvWnd:           30000,
+			data:             data,
+			expireBeforeSave: true,
+			want:             sendsSegment,
+			wantSeq:          1,
+			wantPayloadLen:   len(data),
+			wantFlags:        header.TCPFlagAck,
+		},
+		{
+			// The probe sent before save used up the retries, so the
+			// endpoint gives up instead of probing again.
+			name:             "ZeroWindowProbeRetriesExhausted",
+			rcvWnd:           0,
+			data:             data,
+			maxRetries:       1,
+			expireBeforeSave: true,
+			want:             timesOut,
+		},
+		{
+			name:           "ZeroWindowReopen",
+			rcvWnd:         0,
+			data:           data,
+			want:           sendsSegment,
+			wantSeq:        0,
+			wantPayloadLen: 1,
+			wantFlags:      header.TCPFlagAck,
+			reopenWindow:   true,
+		},
+		{
+			name:   "Idle",
+			rcvWnd: 30000,
+			want:   sendsNothing,
+		},
+		{
+			// Nothing is queued, so the zero window is not probed.
+			name:   "IdleZeroWindow",
+			rcvWnd: 0,
+			want:   sendsNothing,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testcontext.NewWithOpts(t, testcontext.Options{
+				EnableV4: true,
+				MTU:      e2e.DefaultMTU,
+				Clock:    faketime.NewManualClock(),
+			})
+			defer c.Cleanup()
+			c.Stack().SetAllowLiveTCPMigration(true)
+			c.Stack().SetRemoveConf(true)
+
+			if tc.maxRetries != 0 {
+				opt := tcpip.TCPMaxRetriesOption(tc.maxRetries)
+				if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+					t.Fatalf("SetTransportProtocolOption(%d, &%T(%d)): %v", tcp.ProtocolNumber, opt, opt, err)
+				}
+			}
+			c.CreateConnected(testcontext.TestInitialSequenceNumber, tc.rcvWnd, -1 /* epRcvBuf */)
+			if len(tc.data) > 0 {
+				if _, err := c.EP.Write(bytes.NewReader(tc.data), tcpip.WriteOptions{}); err != nil {
+					t.Fatalf("Write failed: %v", err)
+				}
+			}
+			if tc.shutdown {
+				if err := c.EP.Shutdown(tcpip.ShutdownWrite); err != nil {
+					t.Fatalf("Shutdown failed: %v", err)
+				}
+			}
+			var info tcpip.TCPInfoOption
+			if err := c.EP.GetSockOpt(&info); err != nil {
+				t.Fatalf("GetSockOpt(TCPInfoOption): %v", err)
+			}
+			rto := info.RTO
+			if tc.expireBeforeSave {
+				c.Stack().Clock().(*faketime.ManualClock).Advance(rto)
+				rto *= 2
+			}
+			for b := c.GetPacketNonBlocking(); b != nil; b = c.GetPacketNonBlocking() {
+				b.Release()
+			}
+
+			var buf bytes.Buffer
+			if _, err := state.Save(context.Background(), &buf, c.Stack()); err != nil {
+				t.Fatalf("Save failed: %v", err)
+			}
+			restoredStack := stack.New(stack.Options{AllowLiveTCPMigration: true})
+			defer restoredStack.Destroy()
+			if _, err := state.Load(context.Background(), &buf, restoredStack); err != nil {
+				t.Fatalf("Load failed: %v", err)
+			}
+			ep := channel.New(10, e2e.DefaultMTU, "")
+			if err := restoredStack.CreateNIC(1, ep); err != nil {
+				t.Fatalf("CreateNIC failed: %v", err)
+			}
+			if err := restoredStack.AddProtocolAddress(1, tcpip.ProtocolAddress{
+				Protocol:          header.IPv4ProtocolNumber,
+				AddressWithPrefix: testcontext.StackAddrWithPrefix,
+			}, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress failed: %v", err)
+			}
+			restoredStack.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
+			restoredStack.Restore()
+
+			// The restored stack uses the saved clock.
+			clock := restoredStack.Clock().(*faketime.ManualClock)
+			clock.Advance(rto - time.Nanosecond)
+			if pkt := ep.Read(); pkt != nil {
+				pkt.DecRef()
+				t.Fatal("segment sent before one RTO after restore")
+			}
+			if got := restoredStack.Stats().TCP.EstablishedTimedout.Value(); got != 0 {
+				t.Fatal("connection timed out before one RTO after restore")
+			}
+			clock.Advance(time.Nanosecond)
+			pkt := ep.Read()
+			var wantTimeouts uint64
+			if tc.want == timesOut {
+				wantTimeouts = 1
+			}
+			if got := restoredStack.Stats().TCP.EstablishedTimedout.Value(); got != wantTimeouts {
+				t.Errorf("got %d established connection timeouts, want %d", got, wantTimeouts)
+			}
+			if tc.want != sendsSegment {
+				if pkt != nil {
+					pkt.DecRef()
+					t.Fatal("segment sent after restore")
+				}
+				return
+			}
+			if pkt == nil {
+				t.Fatal("no segment one RTO after restore")
+			}
+			defer pkt.DecRef()
+			v := pkt.ToView()
+			defer v.Release()
+			checker.IPv4(t, v,
+				checker.PayloadLen(header.TCPMinimumSize+tc.wantPayloadLen),
+				checker.TCP(
+					checker.DstPort(testcontext.TestPort),
+					checker.TCPSeqNum(uint32(c.IRS.Add(tc.wantSeq))),
+					checker.TCPFlagsMatch(tc.wantFlags, ^header.TCPFlagPsh),
+				),
+			)
+			if !tc.reopenWindow {
+				return
+			}
+
+			ack := stack.NewPacketBuffer(stack.PacketBufferOptions{
+				Payload: c.BuildSegment(nil, &testcontext.Headers{
+					SrcPort: testcontext.TestPort,
+					DstPort: c.Port,
+					Flags:   header.TCPFlagAck,
+					SeqNum:  seqnum.Value(testcontext.TestInitialSequenceNumber).Add(1),
+					AckNum:  c.IRS.Add(1),
+					RcvWnd:  30000,
+				}),
+			})
+			ep.InjectInbound(ipv4.ProtocolNumber, ack)
+			ack.DecRef()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			dataPkt := ep.ReadContext(ctx)
+			if dataPkt == nil {
+				t.Fatal("no data after the window opened")
+			}
+			defer dataPkt.DecRef()
+			dataView := dataPkt.ToView()
+			defer dataView.Release()
+			checker.IPv4(t, dataView,
+				checker.TCP(
+					checker.DstPort(testcontext.TestPort),
+					checker.TCPSeqNum(uint32(c.IRS.Add(1))),
+					checker.Payload(tc.data),
+				),
+			)
+		})
 	}
 }
