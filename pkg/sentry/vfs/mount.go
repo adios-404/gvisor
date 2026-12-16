@@ -165,11 +165,17 @@ type Mount struct {
 	// writers is accessed using atomic memory operations.
 	writers atomicbitops.Int64
 
-	// readOnlySeq is in a writer critical section while SetMountAttrAt has
-	// made the mount read-only but may still undo it. A writer that finds the
-	// mount read-only waits until the critical section ends, so that a change
-	// that is undone does not make it fail. Writer critical sections are
-	// serialized by VirtualFilesystem.mountMu.
+	// readOnlySeq prevents a write operation from failing with EROFS when
+	// SetMountAttrAt makes the mount read-only and then undoes that change.
+	//
+	// SetMountAttrAt can make the mount read-only (set the MSB of writers)
+	// before it has checked all the mounts that it changes. It enters a
+	// writer critical section of readOnlySeq before it makes the mount
+	// read-only, and leaves it only after it has kept or undone the change. A
+	// write operation that finds the mount read-only waits until no writer
+	// critical section is in progress, then checks writers again. Write
+	// operations on a writable mount do not use readOnlySeq. Writer critical
+	// sections are serialized by VirtualFilesystem.mountMu.
 	readOnlySeq sync.SeqCount `state:"nosave"`
 }
 
@@ -993,8 +999,8 @@ func (vfs *VirtualFilesystem) SetMountAttrAt(ctx context.Context, creds *auth.Cr
 	}
 	// Check the mounts in order, the target first. A mount that must become
 	// read-only does so when it is checked, and the change is undone if a
-	// later check fails. Until then, writers that find such a mount read-only
-	// wait (see CheckBeginWrite).
+	// later check fails. Until then, write operations that find such a mount
+	// read-only wait (see CheckBeginWrite).
 	opts := make([]MountOptions, len(mnts))
 	madeReadOnly := make([]*Mount, 0, len(mnts))
 	committed := false
@@ -1922,7 +1928,7 @@ func (vfs *VirtualFilesystem) SetMountReadOnly(mnt *Mount, ro bool) error {
 
 // CheckBeginWrite increments the counter of in-progress write operations on
 // mnt. If mnt is mounted MS_RDONLY, CheckBeginWrite does nothing and returns
-// EROFS. If SetMountAttrAt may still undo a change of mnt to read-only,
+// EROFS. If SetMountAttrAt can still undo a change of mnt to read-only,
 // CheckBeginWrite first waits until the change is kept or undone.
 //
 // If CheckBeginWrite succeeds, EndWrite must be called when the write
@@ -1934,16 +1940,26 @@ func (mnt *Mount) CheckBeginWrite() error {
 	return nil
 }
 
-// checkBeginWriteReadOnly handles an increment of mnt.writers that found mnt
-// read-only. It returns EROFS with the increment undone, unless a change of
-// mnt to read-only is undone; then it returns nil with mnt.writers
-// incremented.
+// checkBeginWriteReadOnly returns nil if mnt is writable, and EROFS if mnt is
+// read-only. If SetMountAttrAt can still undo a change of mnt to read-only,
+// checkBeginWriteReadOnly first waits until the change is kept or undone. If
+// it returns nil, it keeps the increment of mnt.writers for the write
+// operation, and EndWrite must be called when the operation is finished. If
+// it returns EROFS, it undoes the increment.
+//
+// Preconditions:
+//   - mnt.writers was incremented for the write operation.
+//   - The incremented value was negative.
 func (mnt *Mount) checkBeginWriteReadOnly() error {
-	// While the increment is held, mnt cannot become read-only (see
-	// setReadOnlyLocked), so only a change that is already in progress can be
-	// undone. Wait until it is kept or undone.
+	// setReadOnlyLocked fails to make mnt read-only if mnt.writers is not 0.
+	// Thus, while the increment of mnt.writers is held, a writable mnt cannot
+	// become read-only, and only a change that started before the increment
+	// can be undone. One wait for the end of the readOnlySeq writer critical
+	// section of that change is sufficient, and ReadOk is not necessary.
 	mnt.readOnlySeq.BeginRead()
 	if mnt.writers.Load() >= 0 {
+		// mnt is writable now: the change was undone, or another change made
+		// mnt writable. Keep the increment for the write operation.
 		return nil
 	}
 	mnt.writers.Add(-1)

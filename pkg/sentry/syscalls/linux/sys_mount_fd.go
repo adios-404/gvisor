@@ -297,7 +297,7 @@ func MountSetattr(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (ui
 		}
 	}
 	var attr linux.MountAttr
-	attr.UnmarshalUnsafe(buf)
+	attr.UnmarshalBytes(buf)
 
 	// A call that changes nothing succeeds without looking up the path.
 	if attr.AttrSet == 0 && attr.AttrClr == 0 && attr.Propagation == 0 {
