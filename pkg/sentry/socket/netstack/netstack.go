@@ -1223,6 +1223,12 @@ func GetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, family
 
 		v := primitive.Uint32(ep.SocketOptions().GetMark())
 		return &v, nil
+	case linux.SO_PEEK_OFF:
+		// See SetSockOptSocket.
+		if socket.IsTCP(s) {
+			return nil, syserr.ErrNotSupported
+		}
+		fallthrough
 	default:
 		if v, err, handled := getSockOptSocketCustom(t, s, ep, name, outLen); handled {
 			return v, err
@@ -2220,7 +2226,6 @@ func SetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, name i
 		linux.SO_DOMAIN,
 		linux.SO_RXQ_OVFL,
 		linux.SO_WIFI_STATUS,
-		linux.SO_PEEK_OFF,
 		linux.SO_NOFCS,
 		linux.SO_LOCK_FILTER,
 		linux.SO_SELECT_ERR_QUEUE,
@@ -2260,6 +2265,17 @@ func SetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, name i
 		linux.SO_RCVPRIORITY:
 		incrementBadSetSocketOptionMetric(t, &socketLevelSocketFieldValue, name)
 		return nil
+	case linux.SO_PEEK_OFF:
+		incrementBadSetSocketOptionMetric(t, &socketLevelSocketFieldValue, name)
+		if !socket.IsTCP(s) {
+			return nil
+		}
+		// TCP MSG_PEEK ignores the peek offset. Fail like Linux before
+		// 6.10 (6.12 for IPv6), so that applications do not rely on it.
+		if len(optVal) < sizeOfInt32 {
+			return syserr.ErrInvalidArgument
+		}
+		return syserr.ErrNotSupported
 	default:
 		if err, handled := setSockOptSocketCustom(t, s, ep, name, optVal); handled {
 			return err
@@ -2471,7 +2487,7 @@ func (s *sock) setSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, optVa
 		return syserr.ErrUnknownProtocolOption
 	}
 
-	family, _, _ := s.Type()
+	family, skType, _ := s.Type()
 	if family != linux.AF_INET6 {
 		return syserr.ErrUnknownProtocolOption
 	}
@@ -2506,6 +2522,9 @@ func (s *sock) setSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, optVa
 		if err != nil {
 			return err
 		}
+		if skType == linux.SOCK_STREAM {
+			return syserr.ErrProtocol
+		}
 
 		return syserr.TranslateNetstackError(ep.SetSockOpt(&tcpip.AddMembershipOption{
 			NIC:           tcpip.NICID(req.InterfaceIndex),
@@ -2516,6 +2535,9 @@ func (s *sock) setSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, optVa
 		req, err := copyInMulticastV6Request(optVal)
 		if err != nil {
 			return err
+		}
+		if skType == linux.SOCK_STREAM {
+			return syserr.ErrProtocol
 		}
 
 		return syserr.TranslateNetstackError(ep.SetSockOpt(&tcpip.RemoveMembershipOption{

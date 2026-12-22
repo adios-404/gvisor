@@ -24,17 +24,16 @@ import (
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 )
 
 const linkAddr = tcpip.LinkAddress("\x02\x02\x03\x04\x05\x06")
 
 var (
-	linkLocalAddr          = testutil.MustParse6("fe80::1")
-	linkLocalMulticastAddr = testutil.MustParse6("ff02::1")
-	uniqueLocalAddr1       = testutil.MustParse6("fc00::1")
-	uniqueLocalAddr2       = testutil.MustParse6("fd00::2")
-	globalAddr             = testutil.MustParse6("a000::1")
+	linkLocalAddr          = netip.MustParseAddr("fe80::1")
+	linkLocalMulticastAddr = netip.MustParseAddr("ff02::1")
+	uniqueLocalAddr1       = netip.MustParseAddr("fc00::1")
+	uniqueLocalAddr2       = netip.MustParseAddr("fd00::2")
+	globalAddr             = netip.MustParseAddr("a000::1")
 )
 
 func TestEthernetAdddressToModifiedEUI64(t *testing.T) {
@@ -52,7 +51,7 @@ func TestEthernetAdddressToModifiedEUI64(t *testing.T) {
 }
 
 func TestLinkLocalAddr(t *testing.T) {
-	if got, want := header.LinkLocalAddr(linkAddr), testutil.MustParse6("fe80::2:3ff:fe04:506"); got != want {
+	if got, want := header.LinkLocalAddr(linkAddr), netip.MustParseAddr("fe80::2:3ff:fe04:506"); got != want {
 		t.Errorf("got LinkLocalAddr(%s) = %s, want = %s", linkAddr, got, want)
 	}
 }
@@ -601,6 +600,88 @@ func TestTryParseTransportProtocol(t *testing.T) {
 			}(),
 			wantProto:   header.TCPProtocolNumber,
 			wantSuccess: false,
+		},
+		{
+			name: "DstHdrMaxLenTruncated",
+			buf: func() []byte {
+				b := make([]byte, header.IPv6MinimumSize+2)
+				h := header.IPv6(b)
+				h.SetNextHeader(uint8(header.IPv6DestinationOptionsExtHdrIdentifier))
+				b[header.IPv6MinimumSize] = uint8(header.IPv6DestinationOptionsExtHdrIdentifier)
+				b[header.IPv6MinimumSize+1] = 255 // (255+1)*8 = 2048 bytes.
+				return b
+			}(),
+			wantProto:   tcpip.TransportProtocolNumber(header.IPv6DestinationOptionsExtHdrIdentifier),
+			wantSuccess: false,
+		},
+		{
+			name: "DstHdrMaxLenOneShort",
+			buf: func() []byte {
+				const extLen = (255 + 1) * 8
+				b := make([]byte, header.IPv6MinimumSize+extLen-1)
+				h := header.IPv6(b)
+				h.SetNextHeader(uint8(header.IPv6DestinationOptionsExtHdrIdentifier))
+				b[header.IPv6MinimumSize] = uint8(header.TCPProtocolNumber)
+				b[header.IPv6MinimumSize+1] = 255
+				return b
+			}(),
+			wantProto:   tcpip.TransportProtocolNumber(header.IPv6DestinationOptionsExtHdrIdentifier),
+			wantSuccess: false,
+		},
+		{
+			name: "DstHdrMaxLenTCP",
+			buf: func() []byte {
+				const extLen = (255 + 1) * 8
+				b := make([]byte, header.IPv6MinimumSize+extLen+1)
+				h := header.IPv6(b)
+				h.SetNextHeader(uint8(header.IPv6DestinationOptionsExtHdrIdentifier))
+				b[header.IPv6MinimumSize] = uint8(header.TCPProtocolNumber)
+				b[header.IPv6MinimumSize+1] = 255
+				return b
+			}(),
+			wantProto:   header.TCPProtocolNumber,
+			wantSuccess: true,
+		},
+		{
+			name: "AuthHdrLen254Truncated",
+			buf: func() []byte {
+				b := make([]byte, header.IPv6MinimumSize+2)
+				h := header.IPv6(b)
+				h.SetNextHeader(uint8(header.IPv6AuthenticationExtHdrIdentifier))
+				b[header.IPv6MinimumSize] = uint8(header.IPv6AuthenticationExtHdrIdentifier)
+				b[header.IPv6MinimumSize+1] = 254 // (254+2)*4 = 1024 bytes.
+				return b
+			}(),
+			wantProto:   tcpip.TransportProtocolNumber(header.IPv6AuthenticationExtHdrIdentifier),
+			wantSuccess: false,
+		},
+		{
+			name: "AuthHdrLen255Truncated",
+			buf: func() []byte {
+				const extLen = (255 + 2) * 4
+				b := make([]byte, header.IPv6MinimumSize+extLen-1)
+				h := header.IPv6(b)
+				h.SetNextHeader(uint8(header.IPv6AuthenticationExtHdrIdentifier))
+				b[header.IPv6MinimumSize] = uint8(header.TCPProtocolNumber)
+				b[header.IPv6MinimumSize+1] = 255
+				return b
+			}(),
+			wantProto:   tcpip.TransportProtocolNumber(header.IPv6AuthenticationExtHdrIdentifier),
+			wantSuccess: false,
+		},
+		{
+			name: "AuthHdrLen255TCP",
+			buf: func() []byte {
+				const extLen = (255 + 2) * 4
+				b := make([]byte, header.IPv6MinimumSize+extLen+1)
+				h := header.IPv6(b)
+				h.SetNextHeader(uint8(header.IPv6AuthenticationExtHdrIdentifier))
+				b[header.IPv6MinimumSize] = uint8(header.TCPProtocolNumber)
+				b[header.IPv6MinimumSize+1] = 255
+				return b
+			}(),
+			wantProto:   header.TCPProtocolNumber,
+			wantSuccess: true,
 		},
 	}
 

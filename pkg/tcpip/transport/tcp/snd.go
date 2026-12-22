@@ -181,9 +181,6 @@ type sender struct {
 	// maxRetries is the maximum permitted retransmissions.
 	maxRetries uint32
 
-	// gso is set if generic segmentation offload is enabled.
-	gso bool
-
 	// state is the current state of congestion control for this endpoint.
 	state tcpip.CongestionControlState
 
@@ -311,14 +308,13 @@ func initSender(ep *Endpoint, iss, irs seqnum.Value, sndWnd seqnum.Size, mss uin
 			RTO: 1 * time.Second,
 		},
 		smallSegmentEnd: iss + 1,
-		gso:             ep.gso.Type != stack.GSONone,
 		writeList: protectedWriteList{
 			set: make(map[*segment]struct{}),
 		},
 	}
 
-	if ep.snd.gso {
-		ep.snd.ep.gso.MSS = uint16(maxPayloadSize)
+	if ep.gso.Type != stack.GSONone {
+		ep.gso.MSS = uint16(maxPayloadSize)
 	}
 
 	ep.snd.cc = ep.snd.initCongestionControl(ep.cc)
@@ -331,11 +327,11 @@ func initSender(ep *Endpoint, iss, irs seqnum.Value, sndWnd seqnum.Size, mss uin
 		ep.snd.SndWndScale = uint8(sndWndScale)
 	}
 
-	ep.snd.resendTimer.init(ep.snd.ep.stack.Clock(), timerHandler(ep.snd.ep, ep.snd.retransmitTimerExpired))
-	ep.snd.reorderTimer.init(ep.snd.ep.stack.Clock(), timerHandler(ep.snd.ep, ep.snd.rc.reorderTimerExpired))
-	ep.snd.probeTimer.init(ep.snd.ep.stack.Clock(), timerHandler(ep.snd.ep, ep.snd.probeTimerExpired))
-	ep.snd.corkTimer.init(ep.snd.ep.stack.Clock(), timerHandler(ep.snd.ep, ep.snd.corkTimerExpired))
-	ep.snd.ackTimer.init(ep.snd.ep.stack.Clock(), timerHandler(ep.snd.ep, ep.snd.ackTimerExpired))
+	ep.snd.resendTimer.init(ep.snd.ep, ep.snd.retransmitTimerExpired)
+	ep.snd.reorderTimer.init(ep.snd.ep, ep.snd.rc.reorderTimerExpired)
+	ep.snd.probeTimer.init(ep.snd.ep, ep.snd.probeTimerExpired)
+	ep.snd.corkTimer.init(ep.snd.ep, ep.snd.corkTimerExpired)
+	ep.snd.ackTimer.init(ep.snd.ep, ep.snd.ackTimerExpired)
 
 	ep.snd.updateMaxPayloadSize(int(ep.snd.ep.route.MTU()), 0)
 	// Initialize SACK Scoreboard after updating max payload size as we use
@@ -415,7 +411,7 @@ func (s *sender) updateMaxPayloadSize(mtu, count int) {
 
 	oldMSS := s.MaxPayloadSize
 	s.MaxPayloadSize = m
-	if s.gso {
+	if s.ep.gso.Type != stack.GSONone {
 		s.ep.gso.MSS = uint16(m)
 	}
 
@@ -587,12 +583,6 @@ func (s *sender) resendSegment() {
 // +checklocks:s.ep.mu
 // +checklocksexclude:s.rtt.rttMutex
 func (s *sender) retransmitTimerExpired() tcpip.Error {
-	// Check if the timer actually expired or if it's a spurious wake due
-	// to a previously orphaned runtime timer.
-	if s.resendTimer.isUninitialized() || !s.resendTimer.checkExpiration() {
-		return nil
-	}
-
 	// TODO(b/147297758): Band-aid fix, retransmitTimer can fire in some edge cases
 	// when writeList is empty. Remove this once we have a proper fix for this
 	// issue.
@@ -759,7 +749,7 @@ func (s *sender) splitSeg(seg *segment, size int) {
 	// ref: net/ipv4/tcp_output.c::tcp_write_xmit(), tcp_mss_split_point()
 	// ref: net/ipv4/tcp_output.c::tcp_write_wakeup(), tcp_snd_wnd_test()
 	if seg.payloadSize() > s.MaxPayloadSize {
-		seg.flags ^= header.TCPFlagPsh
+		seg.flags &^= header.TCPFlagPsh
 	}
 	seg.pkt.Data().CapLength(size)
 }
@@ -1144,7 +1134,7 @@ func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
 // +checklocksexclude:s.rtt.rttMutex
 func (s *sender) sendData() {
 	limit := s.MaxPayloadSize
-	if s.gso {
+	if s.ep.gso.Type != stack.GSONone {
 		limit = int(s.ep.gso.MaxSize - header.TCPTotalHeaderMaximumSize - 1)
 	}
 	end := s.SndUna.Add(s.SndWnd)
@@ -1947,6 +1937,26 @@ func (s *sender) sendEmptyAck(seq seqnum.Value, sackBlocks []header.SACKBlock) t
 	return nil
 }
 
+// sendAckProbe sends a dataless ACK with sequence number SND.UNA-1. The peer
+// cannot accept it, so it replies with its current ACK and window, unless it
+// rate-limits such replies. A peer that checks the sequence number before it
+// processes the ACK field drops the probe without reading its ACK, window and
+// SACK fields, so the probe does not change what the receiver acknowledged or
+// advertised. Like any ACK, the probe counts as a send for the idle restart
+// check. The probe is not counted as a zero-window probe, so a lost probe does
+// not use up a retry. A reply from a peer with a zero window shows that the
+// peer is alive, so it counts as the answer to an unanswered zero-window probe.
+//
+// +checklocks:s.ep.mu
+func (s *sender) sendAckProbe() {
+	s.LastSendTime = s.ep.stack.Clock().NowMonotonic()
+	r := s.ep.rcv
+	// Round up, so that a peer that reads the window of a segment that it
+	// cannot accept does not see the right edge of the window retract.
+	wnd := min((r.currentWindow()+1<<r.RcvWndScale-1)>>r.RcvWndScale, math.MaxUint16)
+	s.ep.sendEmptyRaw(header.TCPFlagAck, s.SndUna-1, r.RcvNxt, wnd, nil /* sackBlocks */)
+}
+
 // maybeSendOutOfWindowAck sends an ACK if we are not being rate limited
 // currently.
 // +checklocks:s.ep.mu
@@ -1973,9 +1983,6 @@ func (s *sender) updateWriteNext(seg *segment) {
 // +checklocks:s.ep.mu
 // +checklocksexclude:s.rtt.rttMutex
 func (s *sender) ackTimerExpired() tcpip.Error {
-	if s.ackTimer.isUninitialized() || !s.ackTimer.checkExpiration() {
-		return nil
-	}
 	if s.ep.EndpointState().connected() && s.ep.rcv.RcvNxt != s.MaxSentAck {
 		// No response carried the ACK in time, so the connection is not
 		// interactive (Linux tcp_delack_timer_handler()).
@@ -1990,12 +1997,6 @@ func (s *sender) ackTimerExpired() tcpip.Error {
 // +checklocks:s.ep.mu
 // +checklocksexclude:s.rtt.rttMutex
 func (s *sender) corkTimerExpired() tcpip.Error {
-	// Check if the timer actually expired or if it's a spurious wake due
-	// to a previously orphaned runtime timer.
-	if s.corkTimer.isUninitialized() || !s.corkTimer.checkExpiration() {
-		return nil
-	}
-
 	// Assign sequence number and flags to the segment.
 	seg := s.writeNext
 	if seg == nil {

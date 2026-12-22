@@ -18,6 +18,7 @@ import (
 	"path"
 
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/sentry/devices/tpuproxy/vfio"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -76,12 +77,15 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	kernelSub := kernelDir(ctx, fs, creds)
 	fs.addDMIDirs(ctx, creds, classSub, devicesSub)
 
+	dr := vfio.TPUDeviceRemappingFromContext(ctx)
+
 	sysDevicesPath := path.Join(fs.testSysfsPathPrefix, sysDevicesMainPath)
 	iommuGroupsPath := path.Join(fs.testSysfsPathPrefix, iommuGroupSysPath)
 	pciInfos, err := pciDeviceInfos(sysDevicesPath, iommuGroupsPath)
 	if err != nil {
 		return err
 	}
+	applyTPUDeviceRemappingToPCIInfos(pciInfos, dr)
 
 	sysDevicesSub, err := fs.mirrorSysDevicesDir(ctx, creds, sysDevicesPath, pciInfos)
 	if err != nil {
@@ -103,11 +107,9 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	if err != nil {
 		return err
 	}
-	busSub["pci"] = fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
-		"devices": fs.newDir(ctx, creds, defaultSysDirMode, pciDevicesSub),
-	})
+	busSub["pci"] = fs.newBusPCIDir(ctx, creds, pciDevicesSub, nil)
 
-	iommuGroups, err := fs.mirrorIOMMUGroups(ctx, creds, iommuGroupsPath, pciInfos)
+	iommuGroups, err := fs.mirrorIOMMUGroups(ctx, creds, iommuGroupsPath, pciInfos, dr)
 	if err != nil {
 		return err
 	}

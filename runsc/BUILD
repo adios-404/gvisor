@@ -1,3 +1,4 @@
+load("//external/tools/plugin-stack:defs.bzl", "plugin_build")
 load("//tools:defs.bzl", "go_binary", "go_cov", "go_test")
 load("//tools:deps.bzl", "deps_test")
 
@@ -20,6 +21,7 @@ go_binary(
     srcs = ["main.go"],
     noasan = True,
     pure = True,
+    static_gomaxprocs = 2,
     tags = ["staging"],
     # Do NOT add new visibility entries here.
     # Users should depend on the gVisor release fileset,
@@ -33,6 +35,16 @@ go_binary(
     ],
 )
 
+plugin_build(
+    name = "runsc-plugin-stack-build",
+    srcs = [":runsc-plugin-stack"],
+    tags = [
+        "manual",
+        "network_plugins",
+    ],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+)
+
 go_binary(
     name = "runsc-plugin-stack",
     srcs = ["main_plugin_stack.go"],
@@ -40,6 +52,7 @@ go_binary(
     nogo = False,
     pure = False,
     static = True,
+    static_gomaxprocs = 2,
     tags = ["network_plugins"],
     visibility = [
         "//visibility:public",
@@ -73,6 +86,7 @@ go_binary(
     gotags = ["lockdep"],
     race = "on",
     static = True,
+    static_gomaxprocs = 2,
     visibility = [
         "//visibility:public",
     ],
@@ -108,6 +122,10 @@ deps_test(
         "//pkg/sentry/control/controlapi",
         "//runsc/boot/sentryapi",
         "//runsc/boot/procfs",
+
+        # Hook that initializes custom profilers. Keep its implementations free
+        # of Sentry dependencies.
+        "//runsc/boot/pprof",
 
         # Coverage support, linked through //pkg/coverage.
         "@io_bazel_rules_go//go/tools/coverdata",
@@ -176,13 +194,13 @@ go_cov(
     ],
     outs = ["runsc_cov"],
     cmd =
-        "\"$(location //tools:build_cover.sh)\" " +
-        "\"$(location //runsc:runsc_cov)\" " +
-        "\"$(location //:gopath)\" " +
-        "\"$(location //:go.mod)\" " +
-        "\"$(location //:go.sum)\" " +
-        "\"$(location main.go)\" " +
-        "\"$(location //tools:go_cover_toolchain)\" " +
+        "\"$(execpath //tools:build_cover.sh)\" " +
+        "\"$(execpath //runsc:runsc_cov)\" " +
+        "\"$(execpath //:gopath)\" " +
+        "\"$(execpath //:go.mod)\" " +
+        "\"$(execpath //:go.sum)\" " +
+        "\"$(execpath main.go)\" " +
+        "\"$(execpath //tools:go_cover_toolchain)\" " +
         "\"false\" ",
     tags = ["manual"],
     visibility = ["//debian:__pkg__"],
@@ -200,13 +218,13 @@ go_cov(
     ],
     outs = ["runsc_race_cov"],
     cmd =
-        "\"$(location //tools:build_cover.sh)\" " +
-        "\"$(location //runsc:runsc_race_cov)\" " +
-        "\"$(location //:gopath)\" " +
-        "\"$(location //:go.mod)\" " +
-        "\"$(location //:go.sum)\" " +
-        "\"$(location main.go)\" " +
-        "\"$(location //tools:go_cover_toolchain)\" " +
+        "\"$(execpath //tools:build_cover.sh)\" " +
+        "\"$(execpath //runsc:runsc_race_cov)\" " +
+        "\"$(execpath //:gopath)\" " +
+        "\"$(execpath //:go.mod)\" " +
+        "\"$(execpath //:go.sum)\" " +
+        "\"$(execpath main.go)\" " +
+        "\"$(execpath //tools:go_cover_toolchain)\" " +
         "\"true\" ",
     tags = ["manual"],
     visibility = ["//debian:__pkg__"],

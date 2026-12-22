@@ -194,6 +194,7 @@ build_test(
     targets = [
         "//test/e2e:integration_test",
         "//test/image:image_test",
+        "//test/passt:passt_test",
         "//test/root:crictl_test",
         "//test/root:root_test",
         "//test/benchmarks/base:startup_test",
@@ -260,28 +261,6 @@ go_path(
         "//sandboxexec/sandbox",
         "//tools/xdp/cmd",
     ],
-)
-
-# CC toolchain targets for cross-compilation.
-# Required to be explicitly specified in bazel >= 5.
-toolchain(
-    name = "cc_toolchain_k8",
-    target_compatible_with = [
-        "@platforms//os:linux",
-        "@platforms//cpu:x86_64",
-    ],
-    toolchain = "@crosstool//:cc-compiler-k8",
-    toolchain_type = "@bazel_tools//tools/cpp:toolchain_type",
-)
-
-toolchain(
-    name = "cc_toolchain_aarch64",
-    target_compatible_with = [
-        "@platforms//os:linux",
-        "@platforms//cpu:aarch64",
-    ],
-    toolchain = "@crosstool//:cc-compiler-aarch64",
-    toolchain_type = "@bazel_tools//tools/cpp:toolchain_type",
 )
 
 filegroup(

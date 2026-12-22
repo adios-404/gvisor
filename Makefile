@@ -76,10 +76,6 @@ query: ## Runs a bazel query. E.g. make query TARGETS=//test/...
 	@$(call query,$(OPTIONS) $(TARGETS))
 .PHONY: query
 
-mod: ## Runs a bazel mod command. E.g. make mod TARGETS="deps --output json"
-	@$(call mod,$(OPTIONS) $(TARGETS))
-.PHONY: mod
-
 sudo: ## Runs the given $(TARGETS) as per run, but using "sudo -E". E.g. make sudo TARGETS=test/root:root_test ARGS=-test.v
 	@$(call sudo,$(TARGETS),$(ARGS))
 .PHONY: sudo
@@ -93,7 +89,7 @@ include tools/images.mk
 # addition to the $(BRANCH_NAME) and $(BUILD_ROOTS) variables.
 ifneq (,$(wildcard tools/google.mk))
 include tools/google.mk
-else
+else ifneq (,$(bazel_wrapper_goals))
 include tools/bazel.mk
 endif
 
@@ -216,8 +212,11 @@ gazelle-fix: ## Rewrites the BUILD files of the packages in tools/gazelle.bzl to
 	@$(call wrapper,$(BAZEL) run $(BASE_OPTIONS) $(BAZEL_OPTIONS) //:gazelle_fix)
 .PHONY: gazelle-fix
 
-license-check: ## Checks that tools/licensecheck/dependencies.yaml has an entry for every dependency.
-	@$(call run,//tools/licensecheck/main:licensecheck,--mode=verify)
+license-check: ARGS = --mode=verify
+license-check: ## Checks the license catalog; use ARGS=--mode=fetch to update it.
+	@$(call wrapper,$(BAZEL) run $(BASE_OPTIONS) $(BAZEL_OPTIONS) //tools/licensecheck/main:licensecheck \
+	  -- $(ARGS) \
+	  -- $(BAZEL) mod $(BASE_OPTIONS) $(BAZEL_OPTIONS))
 .PHONY: license-check
 
 ##
@@ -240,7 +239,7 @@ runsc: ## Builds the runsc binary.
 .PHONY: runsc
 
 runsc-plugin-stack:
-	@$(call build,-c opt $(PLUGIN_STACK_FLAGS) //runsc:runsc-plugin-stack)
+	@$(call build,//runsc:runsc-plugin-stack-build)
 .PHONY: runsc-plugin-stack
 
 debian: ## Builds the debian packages.
@@ -317,8 +316,10 @@ ifneq (,$(strip $(STAGED_BINARIES) $(EXTRA_SIDECAR_TARGETS) $(filter-out //runsc
 syscall-tests: $(RUNTIME_BIN)
 syscall-tests: syscall_runtime_flags = --test_env=RUNTIME=$(RUNTIME_BIN) --test_env=GVISOR_SIDECAR_BINARIES_DIR=$(RUNTIME_DIR)/gvisor-bin
 endif
+# Syscall tests run test binaries built with KCFI. Build only the test targets,
+# so that Bazel does not also build each test binary without KCFI.
 syscall-tests:
-	@$(call test,$(OPTIONS) $(syscall_runtime_flags) --test_env=HOST_KERNEL=$(HOST_KERNEL) --cxxopt=-Werror $(PARTITIONS) $(if $(TARGETS),-- $(TARGETS),test/syscalls/... test/rtnetlink/...))
+	@$(call test,$(OPTIONS) $(syscall_runtime_flags) --test_env=HOST_KERNEL=$(HOST_KERNEL) --cxxopt=-Werror --build_tests_only $(PARTITIONS) $(if $(TARGETS),-- $(TARGETS),test/syscalls/... test/rtnetlink/...))
 .PHONY: syscall-tests
 
 # `make syscall-test-boot-log` prints the newest runsc boot log written by a
@@ -356,8 +357,8 @@ endif
 .PHONY: moby-tests
 
 do-tests: $(RUNTIME_BIN)
-	@$(RUNTIME_BIN) --rootless do true
-	@$(RUNTIME_BIN) --rootless -network=none do true
+	@$(RUNTIME_BIN) --rootless --ignore-cgroups do true
+	@$(RUNTIME_BIN) --rootless --ignore-cgroups -network=none do true
 	@sudo $(RUNTIME_BIN) do true
 .PHONY: do-tests
 
