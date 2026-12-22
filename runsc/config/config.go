@@ -373,6 +373,9 @@ type Config struct {
 	// Don't configure cgroups.
 	IgnoreCgroups bool `flag:"ignore-cgroups"`
 
+	// DeviceCgroup controls host device confinement in the sandbox cgroup.
+	DeviceCgroup DeviceCgroupPolicy `flag:"device-cgroup"`
+
 	// InSandboxCgroup indicates the cgroup setup inside the sandbox.
 	InSandboxCgroup InSandboxCgroupType `flag:"in-sandbox-cgroup"`
 
@@ -534,6 +537,10 @@ type Config struct {
 	// AllowRootfsTarAnnotation indicates whether the rootfs tar annotation
 	// should be allowed.
 	AllowRootfsTarAnnotation bool `flag:"allow-rootfs-tar-annotation"`
+
+	// UTSNamespacePolicy controls how non-empty UTS namespace paths in root
+	// container specs are handled.
+	UTSNamespacePolicy UTSNamespacePolicy `flag:"uts-namespace-policy"`
 
 	// ControlRPCStopTimeout is the grace period given to in-flight RPCs on
 	// the sandbox control (urpc) socket when the sandbox is shutting down.
@@ -1014,6 +1021,55 @@ func (n *GoferNetworkNamespace) Get() any {
 // String implements flag.Value.
 func (n GoferNetworkNamespace) String() string {
 	return string(n)
+}
+
+// DeviceCgroupPolicy controls how runsc applies the sandbox's host device rules.
+type DeviceCgroupPolicy int
+
+const (
+	// DeviceCgroupEnforce requires the rules to be installed.
+	DeviceCgroupEnforce DeviceCgroupPolicy = iota
+	// DeviceCgroupBestEffort attempts to install the rules and warns on failure.
+	DeviceCgroupBestEffort
+	// DeviceCgroupSkip skips installing the rules.
+	DeviceCgroupSkip
+)
+
+// Set implements flag.Value.
+func (p *DeviceCgroupPolicy) Set(v string) error {
+	switch v {
+	case "enforce":
+		*p = DeviceCgroupEnforce
+	case "best-effort":
+		*p = DeviceCgroupBestEffort
+	case "skip":
+		*p = DeviceCgroupSkip
+	default:
+		return fmt.Errorf("invalid device cgroup policy %q", v)
+	}
+	return nil
+}
+
+// Ptr returns a pointer to a copy of p.
+func (p DeviceCgroupPolicy) Ptr() *DeviceCgroupPolicy {
+	return &p
+}
+
+// Get implements flag.Getter.
+func (p *DeviceCgroupPolicy) Get() any { return *p }
+
+// String implements flag.Value.
+func (p DeviceCgroupPolicy) String() string {
+	switch p {
+	case DeviceCgroupEnforce:
+		return "enforce"
+	case DeviceCgroupBestEffort:
+		return "best-effort"
+	case DeviceCgroupSkip:
+		return "skip"
+	default:
+		panic(fmt.Sprintf("invalid device cgroup policy %d", p))
+	}
 }
 
 // InSandboxCgroupType tells which cgroup setup to use inside the sandbox.
@@ -2061,6 +2117,59 @@ func (m LandlockMode) String() string {
 		return "enabled"
 	default:
 		panic(fmt.Sprintf("invalid landlock mode %d", m))
+	}
+}
+
+// UTSNamespacePolicy dictates how a non-empty UTS namespace path in a root
+// container spec should be handled.
+type UTSNamespacePolicy int
+
+const (
+	// UTSNamespacePolicyEnforce rejects root container specs that specify a
+	// non-empty UTS namespace path, because runsc virtualizes UTS state and
+	// does not join host or external UTS namespaces.
+	UTSNamespacePolicyEnforce UTSNamespacePolicy = iota
+
+	// UTSNamespacePolicyIgnore ignores non-empty UTS namespace paths in root
+	// container specs and continues using the sandbox's virtualized UTS
+	// namespace. This is useful for runtimes like CRI-O that pin a new per-pod
+	// UTS namespace via pinns.
+	UTSNamespacePolicyIgnore
+)
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (p *UTSNamespacePolicy) Set(v string) error {
+	switch v {
+	case "enforce":
+		*p = UTSNamespacePolicyEnforce
+	case "ignore":
+		*p = UTSNamespacePolicyIgnore
+	default:
+		return fmt.Errorf("invalid UTS namespace policy %q (must be one of: enforce, ignore)", v)
+	}
+	return nil
+}
+
+// Ptr returns a pointer to `p`.
+// Useful in flag declaration line.
+func (p UTSNamespacePolicy) Ptr() *UTSNamespacePolicy {
+	return &p
+}
+
+// Get implements flag.Get.
+func (p *UTSNamespacePolicy) Get() any {
+	return *p
+}
+
+// String implements flag.String.
+func (p UTSNamespacePolicy) String() string {
+	switch p {
+	case UTSNamespacePolicyEnforce:
+		return "enforce"
+	case UTSNamespacePolicyIgnore:
+		return "ignore"
+	default:
+		panic(fmt.Sprintf("invalid UTS namespace policy %d", p))
 	}
 }
 

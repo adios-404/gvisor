@@ -98,6 +98,11 @@ func (s *Stack) SupportsIPv6() bool {
 	return true
 }
 
+// MulticastGroups implements inet.Stack.MulticastGroups.
+func (*Stack) MulticastGroups(int) map[int32][]inet.MulticastGroup {
+	return nil
+}
+
 // IPv6KeepAddrOnDown implements inet.Stack.IPv6KeepAddrOnDown.
 func (*Stack) IPv6KeepAddrOnDown() bool {
 	return false

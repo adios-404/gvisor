@@ -18,6 +18,7 @@ import (
 	"fmt"
 
 	"golang.org/x/sync/errgroup"
+
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"

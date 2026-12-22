@@ -608,6 +608,158 @@ TEST(NetlinkRouteTest, LinkUp) {
   EXPECT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
 }
 
+TEST(NetlinkRouteTest, IPv4MappedPeerHasNoScopeID) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  // Netstack state is not restored.
+  const DisableSave ds;
+
+  const Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+  FileDescriptor netlink =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  sockaddr_in ipv4 = {};
+  ipv4.sin_family = AF_INET;
+  // The first ten bits match fe80::/10 if read as an IPv6 prefix.
+  ASSERT_EQ(inet_pton(AF_INET, "254.128.0.1", &ipv4.sin_addr), 1);
+  ASSERT_NO_ERRNO(LinkAddLocalAddr(netlink, lo.index, AF_INET, 24,
+                                   &ipv4.sin_addr, sizeof(ipv4.sin_addr)));
+  Cleanup remove_addr = Cleanup([&] {
+    EXPECT_NO_ERRNO(LinkDelLocalAddr(netlink, lo.index, AF_INET, 24,
+                                     &ipv4.sin_addr, sizeof(ipv4.sin_addr)));
+  });
+
+  FileDescriptor receiver =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_DGRAM, 0));
+  const int v6only = 0;
+  ASSERT_THAT(setsockopt(receiver.get(), IPPROTO_IPV6, IPV6_V6ONLY, &v6only,
+                         sizeof(v6only)),
+              SyscallSucceedsWithValue(0));
+  sockaddr_in6 listen_addr = {};
+  listen_addr.sin6_family = AF_INET6;
+  ASSERT_THAT(
+      bind(receiver.get(), AsSockAddr(&listen_addr), sizeof(listen_addr)),
+      SyscallSucceedsWithValue(0));
+  socklen_t len = sizeof(listen_addr);
+  ASSERT_THAT(getsockname(receiver.get(), AsSockAddr(&listen_addr), &len),
+              SyscallSucceedsWithValue(0));
+
+  FileDescriptor sender =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+  ASSERT_THAT(bind(sender.get(), AsSockAddr(&ipv4), sizeof(ipv4)),
+              SyscallSucceedsWithValue(0));
+  ipv4.sin_port = listen_addr.sin6_port;
+  const char sent = 'a';
+  ASSERT_THAT(sendto(sender.get(), &sent, sizeof(sent), 0, AsSockAddr(&ipv4),
+                     sizeof(ipv4)),
+              SyscallSucceedsWithValue(sizeof(sent)));
+
+  struct pollfd readable = {.fd = receiver.get(), .events = POLLIN};
+  ASSERT_THAT(RetryEINTR(poll)(&readable, 1, 1000),
+              SyscallSucceedsWithValue(1));
+  char received;
+  sockaddr_in6 peer = {};
+  len = sizeof(peer);
+  ASSERT_THAT(recvfrom(receiver.get(), &received, sizeof(received), 0,
+                       AsSockAddr(&peer), &len),
+              SyscallSucceedsWithValue(sizeof(received)));
+  EXPECT_EQ(received, sent);
+  EXPECT_EQ(len, sizeof(peer));
+  EXPECT_EQ(peer.sin6_family, AF_INET6);
+  in6_addr expected;
+  ASSERT_EQ(inet_pton(AF_INET6, "::ffff:254.128.0.1", &expected), 1);
+  EXPECT_EQ(memcmp(&peer.sin6_addr, &expected, sizeof(expected)), 0);
+  EXPECT_EQ(peer.sin6_scope_id, 0);
+}
+
+TEST(NetlinkRouteTest, LinkChangeMulticast) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  // Don't do cooperative save/restore because netstack state is not restored.
+  const DisableSave ds;
+
+  const FileDescriptor curr_nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup restore_netns = Cleanup([&] {
+    ASSERT_THAT(setns(curr_nsfd.get(), CLONE_NEWNET),
+                SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+
+  Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+  ASSERT_EQ(lo.flags & IFF_MULTICAST, 0u);
+
+  struct sockaddr_nl mcast_addr = {};
+  mcast_addr.nl_family = AF_NETLINK;
+  mcast_addr.nl_groups = RTMGRP_LINK;
+  FileDescriptor listener =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE, &mcast_addr));
+
+  auto expect_multicast_event = [&](bool want_set) {
+    bool notified = false;
+    unsigned int change = 0;
+    struct pollfd pfd = {.fd = listener.get(), .events = POLLIN};
+    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 1000), SyscallSucceedsWithValue(1));
+    ASSERT_NO_ERRNO(NetlinkResponse(
+        listener,
+        [&](const struct nlmsghdr* hdr) {
+          if (hdr->nlmsg_type != RTM_NEWLINK) {
+            return;
+          }
+          const struct ifinfomsg* msg =
+              reinterpret_cast<const struct ifinfomsg*>(NLMSG_DATA(hdr));
+          if (msg->ifi_family == AF_UNSPEC && msg->ifi_index == lo.index &&
+              ((msg->ifi_flags & IFF_MULTICAST) != 0) == want_set) {
+            notified = true;
+            change = msg->ifi_change;
+          }
+        },
+        /*expect_nlmsgerr=*/false));
+    EXPECT_TRUE(notified);
+    EXPECT_EQ(change, static_cast<unsigned int>(IFF_MULTICAST));
+  };
+
+  ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, IFF_MULTICAST, IFF_MULTICAST));
+  lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+  EXPECT_EQ(lo.flags & IFF_MULTICAST, IFF_MULTICAST);
+  expect_multicast_event(/*want_set=*/true);
+
+  ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, 0, IFF_MULTICAST));
+  lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+  EXPECT_EQ(lo.flags & IFF_MULTICAST, 0u);
+  expect_multicast_event(/*want_set=*/false);
+
+  // RTM_NEWLINK applies flag changes before IFLA_MASTER. lo cannot be a
+  // master device, so IFLA_MASTER fails with EOPNOTSUPP, but the flag change
+  // stays applied and is still announced.
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  struct request {
+    struct nlmsghdr hdr;
+    struct ifinfomsg ifm;
+    struct rtattr rtattr;
+    uint32_t master;
+  };
+  struct request req = {};
+  req.hdr.nlmsg_len = sizeof(req);
+  req.hdr.nlmsg_type = RTM_NEWLINK;
+  req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  req.hdr.nlmsg_seq = kSeq;
+  req.ifm.ifi_family = AF_UNSPEC;
+  req.ifm.ifi_index = lo.index;
+  req.ifm.ifi_flags = IFF_MULTICAST;
+  req.ifm.ifi_change = IFF_MULTICAST;
+  req.rtattr.rta_type = IFLA_MASTER;
+  req.rtattr.rta_len = RTA_LENGTH(sizeof(req.master));
+  req.master = lo.index;
+  EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)),
+              PosixErrorIs(EOPNOTSUPP, _));
+
+  lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+  EXPECT_EQ(lo.flags & IFF_MULTICAST, IFF_MULTICAST);
+  expect_multicast_event(/*want_set=*/true);
+}
+
 TEST(NetlinkRouteTest, GetLinkByName) {
   Link loopback_link = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
 
@@ -1557,6 +1709,30 @@ TEST(NetlinkRouteTest, GetRouteUnsupportedFamily) {
         refusalFound = true;
       }));
   EXPECT_TRUE(refusalFound);
+}
+
+TEST(NetlinkRouteTest, GetRouteShortRequest) {
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  struct request {
+    struct nlmsghdr hdr;
+    struct rtgenmsg rgm;
+  };
+
+  struct request req = {};
+  req.hdr.nlmsg_len = sizeof(req);
+  req.hdr.nlmsg_type = RTM_GETROUTE;
+  req.hdr.nlmsg_flags = NLM_F_REQUEST;
+  req.hdr.nlmsg_seq = kSeq;
+
+  req.rgm.rtgen_family = AF_UNSPEC;
+  EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)),
+              PosixErrorIs(EOPNOTSUPP, _));
+
+  req.rgm.rtgen_family = AF_INET;
+  EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)),
+              PosixErrorIs(EINVAL, _));
 }
 
 // GetRouteRoot tests a RTM_GETROUTE + NLM_F_ROOT request.
@@ -4205,9 +4381,9 @@ TEST(NetlinkRouteTest, LinkInfoKind) {
        {std::pair{"veth1", "veth"}, std::pair{"veth2", "veth"},
         std::pair{"br0", "bridge"}, std::pair{"lo", ""}}) {
     SCOPED_TRACE(name);
-    auto link = std::find_if(links.begin(), links.end(), [&](const Link& link) {
-      return link.name == name;
-    });
+    auto link = std::find_if(
+        links.begin(), links.end(),
+        [name = name](const Link& link) { return link.name == name; });
     ASSERT_NE(link, links.end());
     EXPECT_EQ(link->kind, kind);
 

@@ -18,6 +18,7 @@ import (
 	"reflect"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
@@ -119,6 +120,11 @@ func TestEmptyState(t *testing.T) {
 	for _, protocol := range []tcpip.NetworkProtocolNumber{ipv4.ProtocolNumber, ipv6.ProtocolNumber} {
 		if s.Forwarding(protocol) {
 			t.Errorf("Forwarding(%d) = true, want false", protocol)
+		}
+	}
+	for _, family := range []int{linux.AF_INET, linux.AF_INET6} {
+		if got := s.MulticastGroups(family); len(got) != 0 {
+			t.Errorf("MulticastGroups(%d) = %v, want no groups", family, got)
 		}
 	}
 	if s.IPv6KeepAddrOnDown() {

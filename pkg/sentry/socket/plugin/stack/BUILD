@@ -60,6 +60,7 @@ go_test(
     ],
     embed = [":stack"],
     deps = [
+        "//pkg/abi/linux",
         "//pkg/context",
         "//pkg/errors/linuxerr",
         "//pkg/sentry/inet",

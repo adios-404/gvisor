@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"os"
 	"runtime"
 	runtimedebug "runtime/debug"
@@ -41,7 +42,6 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/metric"
-	"gvisor.dev/gvisor/pkg/pinring"
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/rdma"
 	"gvisor.dev/gvisor/pkg/refs"
@@ -140,8 +140,7 @@ type containerInfo struct {
 	goferFilestoreFDs []*fd.FD
 
 	// goferMountConfs contains information about how the gofer mounts have been
-	// configured. The first entry is for rootfs and the following entries are
-	// for bind mounts in Spec.Mounts (in the same order).
+	// configured, in the order that [specutils.MountConfs] takes them.
 	goferMountConfs []specutils.GoferMountConf
 
 	// nvidiaHostSettings holds information on the Nvidia GPU driver.
@@ -383,9 +382,9 @@ type Loader struct {
 	// +checklocks:mu
 	networkArgs *sentryapi.CreateLinksAndRoutesArgs
 
-	// pinRing accumulates host FDs to pin before seccomp filters are
-	// installed.
-	pinRing pinring.PinRing
+	// parkedFDs accumulates host FDs to send to the FD parking sidecar before
+	// seccomp filters are installed.
+	parkedFDs parkedFDs
 
 	// fsSaveFDs are FDs used for user-triggered filesystem checkpoint saving.
 	//
@@ -500,10 +499,6 @@ type Args struct {
 	// ControllerFD is the FD to the URPC controller. The Loader takes ownership
 	// of this FD and may close it at any time.
 	ControllerFD int
-	// PinRingFD is the FD of the donated pin ring where the sentry registers
-	// its expensive-to-release files into. See `//pkg/pinring`.
-	// -1 if there is no ring.
-	PinRingFD int
 	// CPUDMALatencyFD is an FD for /dev/cpu_dma_latency that the boot
 	// process opened to cap host CPU idle states. The Loader takes
 	// ownership of it. -1 if unset.
@@ -533,8 +528,7 @@ type Args struct {
 	// overlayfs mount for certain gofer mounts.
 	GoferFilestoreFDs []int
 	// GoferMountConfs contains information about how the gofer mounts have been
-	// configured. The first entry is for rootfs and the following entries are
-	// for bind mounts in Spec.Mounts (in the same order).
+	// configured, in the order that [specutils.MountConfs] takes them.
 	GoferMountConfs []specutils.GoferMountConf
 	// NumCPU is the number of CPUs to create inside the sandbox.
 	NumCPU int
@@ -840,17 +834,13 @@ func New(args Args) (*Loader, error) {
 		l.root.rootfsUpperTarFD = fd.New(args.RootfsUpperTarFD)
 	}
 
-	// Create kernel and platform.
-	l.pinRing.FD = args.PinRingFD
 	if args.CPUDMALatencyFD >= 0 {
-		if l.pinRing.Exists() {
-			l.pinRing.Add(args.CPUDMALatencyFD)
-		} else {
-			log.Infof("PERF: No pin ring to hold /dev/cpu_dma_latency; not capping host CPU idle states")
-		}
+		l.parkedFDs.add(args.CPUDMALatencyFD)
 		unix.Close(args.CPUDMALatencyFD)
 	}
-	p, err := createPlatform(args.Conf, args.NumCPU, args.Device, args.ID, args.StartupTimer, &l.pinRing, 0 /* tscOffset */)
+
+	// Create kernel and platform.
+	p, err := createPlatform(args.Conf, args.NumCPU, args.Device, args.ID, args.StartupTimer, l.parkedFDs.add, 0 /* tscOffset */)
 	if err != nil {
 		return nil, fmt.Errorf("creating platform: %w", err)
 	}
@@ -903,12 +893,6 @@ func New(args Args) (*Loader, error) {
 			return nil, fmt.Errorf("getting root credentials")
 		}
 	}
-	// Create root network namespace/stack.
-	netns, err := newRootNetworkNamespace(args.Conf, tk, rootUserNs, l.k)
-	if err != nil {
-		return nil, fmt.Errorf("creating network: %w", err)
-	}
-	args.StartupTimer.Reached("network stack created")
 
 	if args.TotalMem > 0 {
 		// Adjust the total memory returned by the Sentry so that applications that
@@ -917,6 +901,13 @@ func New(args Args) (*Loader, error) {
 		usage.MaximumTotalMemoryBytes = args.TotalMem
 		log.Infof("Setting total memory to %.2f GB", float64(args.TotalMem)/(1<<30))
 	}
+
+	// Create root network namespace/stack.
+	netns, err := newRootNetworkNamespace(args.Conf, tk, rootUserNs, l.k)
+	if err != nil {
+		return nil, fmt.Errorf("creating network: %w", err)
+	}
+	args.StartupTimer.Reached("network stack created")
 
 	cpufs := cpuid.HostFeatureSet()
 	if value, ok := args.Spec.Annotations[specutils.AnnotationCPUFeatures]; ok {
@@ -1261,7 +1252,7 @@ func (l *Loader) Destroy() {
 	refs.OnExit()
 }
 
-func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxID string, startupTimer *timing.Timer, pinRing *pinring.PinRing, tscOffset uint64) (platform.Platform, error) {
+func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxID string, startupTimer *timing.Timer, parkFD func(hostFD int), tscOffset uint64) (platform.Platform, error) {
 	platformName := conf.Platform
 	p, err := platform.Lookup(conf.Platform)
 	if err != nil {
@@ -1278,7 +1269,7 @@ func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxI
 		TSCOffset:              tscOffset,
 		SandboxID:              sandboxID,
 		StartupTimer:           startupTimer,
-		PinRing:                pinRing,
+		ParkFD:                 parkFD,
 	})
 	if err != nil {
 		return nil, err
@@ -1540,6 +1531,8 @@ func (l *Loader) prepareSeccompFilters(hostFS filter.HostFSAccess) error {
 }
 
 func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
+	// The FD parking sidecar gets the parked FDs before the filters apply.
+	l.parkedFDs.send()
 	if err := l.prepareSeccompFilters(hostFS); err != nil {
 		return err
 	}
@@ -1561,19 +1554,11 @@ func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
 				return fmt.Errorf("NVIDIA capabilities: %w", err)
 			}
 		}
-		madvFree, err := filter.HostSupportsMadvFree()
-		if err != nil {
-			return err
-		}
-		if !madvFree {
-			log.Infof("SECURITY: Host kernel does not support MADV_FREE, falling back to MADV_DONTNEED")
-		}
 		opts := filter.Options{
 			Platform:              l.k.Platform.SeccompInfo(),
 			HostNetwork:           hostnet,
 			HostNetworkRawSockets: hostnet && l.root.conf.EnableRaw,
 			HostFS:                hostFS,
-			NoMadvFree:            !madvFree,
 			ProcSelfFD:            uint32(l.procSelfFD),
 			ProfileEnable:         l.root.conf.ProfileEnable,
 			NVProxy:               nvproxyEnabled,
@@ -1664,10 +1649,6 @@ func (l *Loader) run() error {
 				return err
 			}
 			l.startupTimer.Reached("network configured")
-		}
-
-		if err := l.pinRing.Finalize(); err != nil {
-			log.Warningf("PERF: Cannot pin files to the pin ring: %v. This slows down gVisor sandbox teardown.", err)
 		}
 
 		// Finally done with all configuration. Setup filters before user code
@@ -1779,7 +1760,7 @@ func (l *Loader) run() error {
 	}
 	// LINT.IfChange
 	l.startupTimer.Reached("kernel started")
-	// LINT.ThenChange(../container/boot_bench_test.go)
+	// LINT.ThenChange(../../tools/bootprofile/bootoutput/bootoutput.go)
 	l.root.procArgs.StartupTimeline.End()
 	l.root.procArgs.StartupTimeline = nil
 	switch l.state {
@@ -2600,6 +2581,19 @@ func (c *sandboxNetstackCreator) newEmptySandboxNetworkStack() (*netstack.Stack,
 		}
 	}
 
+	// Like Linux's tcp_init(), limit receive buffers to 1/128 of memory, but
+	// not below the send buffer limit.
+	if mem := usage.MaximumTotalMemoryBytes; mem > 0 {
+		var opt tcpip.TCPReceiveBufferSizeRangeOption
+		if err := s.Stack.TransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+			return nil, fmt.Errorf("TransportProtocolOption(%d, &%T): %s", tcp.ProtocolNumber, opt, err)
+		}
+		opt.Max = int(min(max(mem/128, tcp.MaxBufferSize), uint64(opt.Max)))
+		if err := s.Stack.SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+			return nil, fmt.Errorf("SetTransportProtocolOption(%d, &%#v): %s", tcp.ProtocolNumber, opt, err)
+		}
+	}
+
 	if err := setTCPDelayedACK(s.Stack, c.tcpDelayedACK); err != nil {
 		return nil, err
 	}
@@ -2688,7 +2682,7 @@ func (c *sandboxNetstackCreator) createStack(loopbackUp bool) (inet.Stack, error
 		DeliverLinkPackets: true,
 		Disabled:           !loopbackUp,
 	}
-	var addrs []sentryapi.IPWithPrefix
+	var addrs []netip.Prefix
 	if loopbackUp {
 		addrs = link.Addresses
 	}

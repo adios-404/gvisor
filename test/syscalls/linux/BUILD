@@ -689,6 +689,7 @@ cc_binary(
         "//test/util:file_descriptor",
         "//test/util:fs_util",
         "//test/util:posix_error",
+        "//test/util:save_util",
         "//test/util:socket_util",
         "//test/util:test_main",
         "//test/util:test_util",
@@ -1290,6 +1291,7 @@ cc_binary(
     linkstatic = 1,
     malloc = "//test/util:errno_safe_allocator",
     deps = select_gtest() + [
+        "//test/util:capability_util",
         "//test/util:epoll_util",
         "//test/util:file_descriptor",
         "//test/util:fs_util",
@@ -1515,7 +1517,11 @@ cc_library(
     name = "landlock_util",
     testonly = 1,
     hdrs = ["landlock_util.h"],
-    deps = ["//test/util:save_util"],
+    deps = [
+        "//test/util:multiprocess_util",
+        "//test/util:posix_error",
+        "//test/util:save_util",
+    ],
 )
 
 cc_binary(
@@ -1598,9 +1604,14 @@ cc_binary(
     malloc = "//test/util:errno_safe_allocator",
     deps = select_gtest() + [
         ":landlock_util",
+        "//test/util:capability_util",
+        "//test/util:cleanup",
+        "//test/util:file_descriptor",
         "//test/util:fs_util",
+        "//test/util:logging",
         "//test/util:multiprocess_util",
         "//test/util:posix_error",
+        "//test/util:save_util",
         "//test/util:temp_path",
         "//test/util:test_main",
         "//test/util:test_util",
@@ -1611,12 +1622,24 @@ cc_binary(
     name = "landlock_v3_test",
     testonly = 1,
     srcs = ["landlock_v3.cc"],
+    data = [
+        ":exec_etxtbsy_workload",
+    ],
+    linkopts = [
+        "-lrt",
+    ],
     linkstatic = 1,
     malloc = "//test/util:errno_safe_allocator",
     deps = select_gtest() + [
         ":landlock_util",
+        "//test/util:capability_util",
+        "//test/util:cleanup",
+        "//test/util:file_descriptor",
+        "//test/util:fs_util",
+        "//test/util:logging",
         "//test/util:multiprocess_util",
         "//test/util:posix_error",
+        "//test/util:save_util",
         "//test/util:temp_path",
         "//test/util:test_main",
         "//test/util:test_util",
@@ -1703,6 +1726,7 @@ cc_binary(
     deps = select_gtest() + [
         "//test/util:file_descriptor",
         "//test/util:fs_util",
+        "//test/util:memory_util",
         "//test/util:posix_error",
         "//test/util:temp_path",
         "//test/util:test_main",
@@ -1894,7 +1918,6 @@ cc_binary(
         "//test/util:temp_path",
         "//test/util:test_main",
         "//test/util:test_util",
-        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/strings",
     ],
 )
@@ -2928,6 +2951,8 @@ cc_binary(
         "//test/util:cleanup",
         "//test/util:file_descriptor",
         "//test/util:fs_util",
+        "//test/util:logging",
+        "//test/util:multiprocess_util",
         "//test/util:posix_error",
         "//test/util:save_util",
         "//test/util:temp_path",
@@ -3176,6 +3201,8 @@ cc_binary(
     linkstatic = 1,
     malloc = "//test/util:errno_safe_allocator",
     deps = select_gtest() + [
+        "//test/util:posix_error",
+        "//test/util:signal_util",
         "//test/util:test_main",
         "//test/util:test_util",
     ],
@@ -3191,7 +3218,6 @@ cc_binary(
     linkstatic = 1,
     malloc = "//test/util:errno_safe_allocator",
     deps = select_gtest() + [
-        "//test/util:cleanup",
         "//test/util:fs_util",
         "//test/util:logging",
         "//test/util:multiprocess_util",
@@ -3425,6 +3451,7 @@ cc_library(
         "//test/util:temp_path",
         "//test/util:test_util",
         "//test/util:thread_util",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/time",
     ],
     alwayslink = 1,
@@ -5542,7 +5569,6 @@ cc_binary(
         "//test/util:save_util",
         "//test/util:test_main",
         "//test/util:test_util",
-        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/time",
     ],
@@ -5598,6 +5624,7 @@ cc_binary(
         "//test/util:temp_path",
         "//test/util:test_main",
         "//test/util:test_util",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
     ],
 )
@@ -5672,6 +5699,7 @@ cc_binary(
         "//test/util:capability_util",
         "//test/util:file_descriptor",
         "//test/util:fs_util",
+        "//test/util:mount_util",
         "//test/util:multiprocess_util",
         "//test/util:posix_error",
         "//test/util:save_util",
@@ -5830,6 +5858,7 @@ cc_binary(
     # We require additional UIDs for this test, so don't include the bazel
     # sandbox as standard.
     deps = select_gtest() + [
+        ":landlock_util",
         "//test/util:capability_util",
         "//test/util:cleanup",
         "//test/util:epoll_util",
@@ -5839,6 +5868,7 @@ cc_binary(
         "//test/util:fuse_util",
         "//test/util:logging",
         "//test/util:mount_util",
+        "//test/util:multiprocess_util",
         "//test/util:posix_error",
         "//test/util:save_util",
         "//test/util:signal_util",
@@ -5846,8 +5876,10 @@ cc_binary(
         "//test/util:test_main",
         "//test/util:test_util",
         "//test/util:thread_util",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
     ],
 )
