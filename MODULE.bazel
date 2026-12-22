@@ -3,11 +3,14 @@ module(
     version = "0.0.1",
 )
 
-bazel_dep(name = "rules_go", version = "0.65.0", repo_name = "io_bazel_rules_go")
+bazel_dep(name = "rules_go", version = "0.66.0", repo_name = "io_bazel_rules_go")
 bazel_dep(name = "gazelle", version = "0.51.3", repo_name = "bazel_gazelle")
 bazel_dep(name = "rules_license", version = "1.0.0")
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
-bazel_dep(name = "buildifier_prebuilt", version = "8.5.1.4")
+bazel_dep(name = "buildifier_prebuilt", version = "10.3.0.2")
+
+bazel_dep(name = "cpplint", version = "2.0.2", dev_dependency = True)
+
 bazel_dep(name = "bazel_lib", version = "3.4.0")
 bazel_dep(name = "yq.bzl", version = "0.4.0")
 bazel_dep(name = "rules_pkg", version = "1.0.1")
@@ -19,14 +22,12 @@ bazel_dep(name = "libbpf", version = "1.7.0.bcr.1")
 bazel_dep(name = "rules_shell", version = "0.8.0")
 bazel_dep(name = "rules_qemu", version = "0.3.0")
 bazel_dep(name = "rules_foreign_cc", version = "0.16.0")
-bazel_dep(name = "grpc", version = "1.84.0", repo_name = "com_github_grpc_grpc")
+bazel_dep(name = "with_cfg.bzl", version = "1.1.0")
+bazel_dep(name = "grpc", version = "1.86.1", repo_name = "com_github_grpc_grpc")
 
 # Select gRPC's c-ares configuration header without a shell.
 bazel_dep(name = "c-ares", version = "1.34.9.bcr.1", repo_name = None)
-
-# gRPC's older minimum imports a removed Google APIs extension repository.
-bazel_dep(name = "envoy_api", version = "0.0.0-20260130-84e8436")
-bazel_dep(name = "protobuf", version = "35.1", repo_name = "com_google_protobuf")
+bazel_dep(name = "protobuf", version = "37.0", repo_name = "com_google_protobuf")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "abseil-cpp", version = "20260817.0", repo_name = "com_google_absl")
 bazel_dep(name = "googletest", version = "1.18.0", repo_name = "com_google_googletest")
@@ -41,6 +42,23 @@ bazel_dep(name = "cel-spec", version = "0.25.1")
 governance = use_extension("//governance/tools/maintainers:repositories.bzl", "governance")
 use_repo(governance, "governance_areas")
 
+# Protobuf 37 separates the C++ reflection headers used by gRPC 1.86.
+single_version_override(
+    module_name = "grpc",
+    patch_strip = 1,
+    patches = ["//tools:grpc_upb_reflection_cc.patch"],
+    version = "1.86.1",
+)
+
+# TODO(https://github.com/protocolbuffers/protobuf/commit/b1f8a6e38): Remove
+# when the release generates stage-1 upb sources without Bash.
+single_version_override(
+    module_name = "protobuf",
+    patch_strip = 1,
+    patches = ["//tools:protobuf-upb-stage1.patch"],
+    version = "37.0",
+)
+
 single_version_override(
     module_name = "rules_go",
     patch_strip = 1,
@@ -48,7 +66,7 @@ single_version_override(
         "//tools:rules_cgo.patch",
         "//tools:rules_go_export.patch",
     ],
-    version = "0.65.0",
+    version = "0.66.0",
 )
 
 single_version_override(
@@ -58,6 +76,14 @@ single_version_override(
 )
 
 ### LLVM
+# TODO(https://github.com/hermeticbuild/hermetic-llvm/commit/c2688aeec):
+# Drop this patch once the musl mirrors are in a module release.
+single_version_override(
+    module_name = "llvm",
+    patch_strip = 1,
+    patches = ["//tools:llvm-musl-mirror.patch"],
+)
+
 # The NVIDIA ABI parser only inspects gVisor's supported CPU architectures.
 llvm_source = use_extension("@llvm//extensions:llvm.bzl", "llvm")
 use_repo(llvm_source, "llvm-project")
@@ -88,35 +114,39 @@ python = use_extension("@rules_python//python/extensions:python.bzl", "python")
 python.defaults(python_version = "3.11")
 python.toolchain(python_version = "3.11")
 
-### Crosstool
-coral_crosstool_extension = use_extension("//tools/bazeldefs:extensions/coral_crosstool.bzl", "coral_crosstool_extension")
-use_repo(coral_crosstool_extension, "coral_crosstool")
-
-crosstool = use_extension("//tools/bazeldefs:extensions/crosstool.bzl", "crosstool_extension")
-use_repo(crosstool, "crosstool")
-
 ### Linux headers
-# Select current UAPI declarations independently of libc and test platforms.
+# BPF programs use these Linux UAPI headers even when another project builds
+# gVisor as a dependency.
 kernel_headers = use_extension("@llvm//kernel/extension:kernel_headers.bzl", "kernel_headers")
-kernel_headers.configure(default_version = "6.18")
 use_repo(kernel_headers, "kernel_headers")
+
+# In gVisor builds, targets without a kernel-version constraint use Linux 6.18
+# headers. A downstream root chooses its own default.
+root_kernel_headers = use_extension("@llvm//kernel/extension:kernel_headers.bzl", "kernel_headers", dev_dependency = True)
+root_kernel_headers.configure(default_version = "6.18")
 
 ### Repo rules
 http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
 
 http_archive(
     name = "libpluginstack",
-    build_file = "//external/tools/plugin-stack:plugin-stack.BUILD",
+    build_file = "//external/tools/plugin-stack:upstream/tldk/BUILD",
     patch_args = ["-p1"],
-    patches = ["//external/tools/plugin-stack:tldk-build.patch"],
+    patches = [
+        "//external/tools/plugin-stack:tldk-build.patch",
+        "//external/tools/plugin-stack:tldk-musl.patch",
+    ],
     sha256 = "00bc2824cbc3024c4e5514ebac7ecab6598dd60e444af9dfeece079bc5b96980",
     strip_prefix = "tldk-cec8ff773c2ee609a1fcbc389aecb4dbb4e3bb88",
     urls = ["https://github.com/alipay/tldk/archive/cec8ff773c2ee609a1fcbc389aecb4dbb4e3bb88.tar.gz"],
 )
 
+# TLDK's DPDK 18.11 patch adds virtio-user's fd and vhost_fd arguments for
+# the sandbox's packet socket and /dev/vhost-net. Port those arguments before
+# upgrading DPDK.
 http_archive(
     name = "plugin_dpdk",
-    build_file = "//external/tools/plugin-stack:dpdk.BUILD",
+    build_file = "//external/tools/plugin-stack:upstream/dpdk/BUILD",
     patch_args = ["-p1"],
     patches = [
         "@libpluginstack//:dpdk/dpdk-v18.11_patches/0001-ip_frag-fix-IPv6-when-MTU-sizes-not-aligned-to-8.patch",
@@ -125,6 +155,7 @@ http_archive(
         "@libpluginstack//:dpdk/dpdk-v18.11_patches/0004-TLDK-v2-compatible-with-tldk-working-as-plugin-stack.patch",
         "@libpluginstack//:dpdk/dpdk-v18.11_patches/0005-vfio-fix-use-after-free-with-multiprocess.patch",
         "//external/tools/plugin-stack:dpdk-build.patch",
+        "//external/tools/plugin-stack:dpdk-musl.patch",
     ],
     sha256 = "0026a9bc67f37f07969101bdf72fd5921169b4744f765118e5db57cace645bee",
     strip_prefix = "dpdk-18.11",
@@ -243,17 +274,6 @@ register_toolchains(
     "@qemu_user_toolchains//:qemu_linux_x86_64_on_linux_aarch64",
 )
 
-# Root certificates.
-#
-# Note that the sha256 hash is omitted here intentionally. This should not be
-# used in any part of the build other than as certificates present in images.
-http_file(
-    name = "google_root_pem",
-    urls = [
-        "https://pki.goog/roots.pem",
-    ],
-)
-
 ### Docker integration test images
 # LTP provides the standalone fsstress filesystem workload.
 http_archive(
@@ -285,6 +305,19 @@ img_pull(
     registries = DOCKER_HUB_REGISTRIES,
     repository = "library/alpine",
     tag = "3.11.5",
+)
+
+img_pull(
+    name = "test_ubuntu",
+    digest = "sha256:64483f3496c1373bfd55348e88694d1c4d0c9b660dee6bfef5e12f43b9933b30",
+    layer_handling = "eager",
+    platforms = [
+        "linux/amd64",
+        "linux/arm64",
+    ],
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/ubuntu",
+    tag = "trusty",
 )
 
 # Both benchmark manifests come from the official alpine:3.24.3 index:
@@ -333,6 +366,24 @@ img_pull(
     tag = "1.4.3",
 )
 
+# Platform manifests from UBI 10 init index:
+# sha256:9aedd4bb69c2ba7a3fc0a1c78aa096bb6a21950cc326102a7c791118b5181191
+img_pull(
+    name = "test_ubi10_init_amd64",
+    digest = "sha256:63830301bcc3f82d6c661c3bb5798efe0e8ecfa964f82533f6376a7b93ae10d5",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "redhat/ubi10-init",
+)
+
+img_pull(
+    name = "test_ubi10_init_arm64",
+    digest = "sha256:53ff736e313e7966e6505dcc265f41e14302083a3c19c0f4423c23c8e36dc3cb",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "redhat/ubi10-init",
+)
+
 # Both platform manifests belong to the official mariadb:12.3.2 index:
 # sha256:a02fe89cb597d4375812b2eac90cf9d0775d4686daa7f7cc750ebbcad7525bbc
 img_pull(
@@ -371,6 +422,20 @@ img_pull(
     registries = DOCKER_HUB_REGISTRIES,
     repository = "library/postgres",
     tag = "18.4",
+)
+
+# The profiling DaemonSet runs GNU rm --one-file-system on a host mount.
+img_pull(
+    name = "profile_helper_ubuntu",
+    digest = "sha256:076e7bf82319619f28dd0aa9c02ab34b055ad37100395b4f49a2ffba04fb5e11",
+    layer_handling = "eager",
+    platforms = [
+        "linux/amd64",
+        "linux/arm64",
+    ],
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/ubuntu",
+    tag = "22.04",
 )
 
 # Select the platform manifest directly to preserve Docker's health check.
@@ -493,9 +558,7 @@ img_pull(
 )
 
 ### Toolchains
-register_toolchains("//:cc_toolchain_k8")
-
-register_toolchains("//:cc_toolchain_aarch64")
+register_toolchains("@llvm//toolchain:all")
 
 ### Go
 go_sdk = use_extension("@io_bazel_rules_go//go:extensions.bzl", "go_sdk")
@@ -503,7 +566,10 @@ go_sdk.from_file(
     name = "go_sdk",
     go_mod = "//:go.mod",
     patch_strip = 1,
-    patches = ["//tools:go_types_memoize.patch"],
+    patches = [
+        "//tools:go_static_gomaxprocs.patch",
+        "//tools:go_types_memoize.patch",
+    ],
 )
 use_repo(go_sdk, "go_sdk")
 
@@ -582,6 +648,7 @@ use_repo(
     "com_github_opencontainers_runtime_spec",
     "com_github_prometheus_client_model",
     "com_github_prometheus_common",
+    "com_github_rakyll_hey",
     "com_github_sirupsen_logrus",
     "com_github_spf13_pflag",
     "com_github_vishvananda_netlink",
@@ -615,6 +682,7 @@ use_repo(
     "org_golang_google_grpc",
     "org_golang_google_protobuf",
     "org_golang_x_crypto",
+    "org_golang_x_crypto_x509roots_fallback",
     "org_golang_x_exp",
     "org_golang_x_exp_typeparams",
     "org_golang_x_mod",
@@ -659,38 +727,38 @@ go_deps.module(
 )
 go_deps.module(
     path = "golang.org/x/crypto",
-    sum = "h1:3ZVCjf8Ggz7zneR/EHRVx68Ctf+2pmIMP2UFhh9cC6M=",
-    version = "v0.57.0",
+    sum = "h1:xS2jhqYbzNrpvkWP2YTDf4TJwBy3ykR03i8vFDxEc7c=",
+    version = "v0.59.0",
 )
 go_deps.module(
     path = "golang.org/x/mod",
-    sum = "h1:qJmnOUb4YB+FsEuM3HcWucdZASCPGhsX6uljO6pog0c=",
-    version = "v0.41.0",
+    sum = "h1:MFuq5J6s35W9D3IjkwyWc9vHh0nENOrt5K8Iof4ofmg=",
+    version = "v0.43.0",
 )
 go_deps.module(
     path = "golang.org/x/sync",
-    sum = "h1:KameEIfc1IkluZyXWLn39Wd4tURc6GbCiISGiZm2bQk=",
-    version = "v0.23.0",
+    sum = "h1:dJnifr0nMV8/SBnBvdo4eSGGnrc3O4FFx6IqvtLcmRs=",
+    version = "v0.25.0",
 )
 go_deps.module(
     path = "golang.org/x/sys",
-    sum = "h1:bbX/i/6MgT9BVLM9RT1thmxL04yeTAhbEz4SyadbXoo=",
-    version = "v0.48.0",
+    sum = "h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=",
+    version = "v0.50.0",
 )
 go_deps.module(
     path = "golang.org/x/tools",
-    sum = "h1:k4Xc/1Om9jwkBJBo4NVLMSARBoWtK10mx+W5BnXCeAI=",
-    version = "v0.51.0",
+    sum = "h1:T3bIVp3zjHG9/aEiFk6BXxFh5/Vcbk7JA5hRq1cG8IU=",
+    version = "v0.53.0",
 )
 go_deps.module(
     path = "golang.org/x/term",
-    sum = "h1:3+OXuTbaKDgwk8jTi3aSLHRlmWqHEUDUtxnbFigO4YE=",
-    version = "v0.46.0",
+    sum = "h1:G6UU1eiSB8nl3DzeUGt7Mg+2SctI8tPS6Z5/mBt6cOk=",
+    version = "v0.48.0",
 )
 go_deps.module(
     path = "golang.org/x/net",
-    sum = "h1:79p50tfZlm0J9YfoDsSi639qSXNGVwEzOPLCxM2FsYU=",
-    version = "v0.60.0",
+    sum = "h1:HCoTmNh9EpD1PpK8gBNFY4gcTY4N+KQEO8ylfIKqFJ0=",
+    version = "v0.63.0",
 )
 go_deps.module(
     path = "github.com/google/go-cmp",
@@ -754,8 +822,8 @@ go_deps.module(
 )
 go_deps.module(
     path = "honnef.co/go/tools",
-    sum = "h1:4bH5o3b5ZULQ4UrBmP+63W9r7qIkqJClEA9ko5YKx+I=",
-    version = "v0.5.1",
+    sum = "h1:+jPbCzuYxYrcoOvCecYUFDj+XJQRmzIhJmlbpps21Zk=",
+    version = "v0.8.2",
 )
 go_deps.module(
     path = "cloud.google.com/go",
@@ -1034,13 +1102,28 @@ go_deps.module(
 )
 go_deps.module(
     path = "golang.org/x/telemetry",
-    sum = "h1:DftxASHKl6JolFPqoN+2WrFO53JvkHwRXvFqf8gsivA=",
-    version = "v0.0.0-20260924152758-ed294f943157",
+    sum = "h1:juaHO1dWannznOvpnfdTIjkqPDBsG9OcdkOBTBlcUCA=",
+    version = "v0.0.0-20261116191925-e77a43154acb",
 )
 go_deps.module(
     path = "golang.org/x/xerrors",
     sum = "h1:H2TDz8ibqkAF6YGhCdN3jS9O0/s90v0rJh3X/OLHEUk=",
     version = "v0.0.0-20220907171357-04be3eba64a2",
+)
+
+# HTTP benchmark client; its source is not imported by gVisor's Go packages.
+go_deps.module(
+    path = "github.com/rakyll/hey",
+    sum = "h1:oc3QhpT8ETXcr5xIE2xgWYNSNA/Z52XA20ku9hWCchY=",
+    version = "v0.1.5",
+)
+go_deps.gazelle_override(
+    directives = [
+        "gazelle:go_naming_convention go_default_library",
+        # In Hey's generated BUILD file, @@// points to the gVisor workspace.
+        "gazelle:go_visibility @@//images/benchmarks/hey:__pkg__",
+    ],
+    path = "github.com/rakyll/hey",
 )
 go_deps.module_override(
     patch_strip = 1,

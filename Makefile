@@ -25,7 +25,6 @@ EMPTY :=
 SPACE := $(EMPTY) $(EMPTY)
 SHELL = /bin/bash
 REPO_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
-COMMA := ,
 
 ## usage: make <target>
 ##         or
@@ -77,10 +76,6 @@ query: ## Runs a bazel query. E.g. make query TARGETS=//test/...
 	@$(call query,$(OPTIONS) $(TARGETS))
 .PHONY: query
 
-mod: ## Runs a bazel mod command. E.g. make mod TARGETS="deps --output json"
-	@$(call mod,$(OPTIONS) $(TARGETS))
-.PHONY: mod
-
 sudo: ## Runs the given $(TARGETS) as per run, but using "sudo -E". E.g. make sudo TARGETS=test/root:root_test ARGS=-test.v
 	@$(call sudo,$(TARGETS),$(ARGS))
 .PHONY: sudo
@@ -94,7 +89,7 @@ include tools/images.mk
 # addition to the $(BRANCH_NAME) and $(BUILD_ROOTS) variables.
 ifneq (,$(wildcard tools/google.mk))
 include tools/google.mk
-else
+else ifneq (,$(bazel_wrapper_goals))
 include tools/bazel.mk
 endif
 
@@ -217,8 +212,11 @@ gazelle-fix: ## Rewrites the BUILD files of the packages in tools/gazelle.bzl to
 	@$(call wrapper,$(BAZEL) run $(BASE_OPTIONS) $(BAZEL_OPTIONS) //:gazelle_fix)
 .PHONY: gazelle-fix
 
-license-check: ## Checks that tools/licensecheck/dependencies.yaml has an entry for every dependency.
-	@$(call run,//tools/licensecheck/main:licensecheck,--mode=verify)
+license-check: ARGS = --mode=verify
+license-check: ## Checks the license catalog; use ARGS=--mode=fetch to update it.
+	@$(call wrapper,$(BAZEL) run $(BASE_OPTIONS) $(BAZEL_OPTIONS) //tools/licensecheck/main:licensecheck \
+	  -- $(ARGS) \
+	  -- $(BAZEL) mod $(BASE_OPTIONS) $(BAZEL_OPTIONS))
 .PHONY: license-check
 
 ##
@@ -241,7 +239,7 @@ runsc: ## Builds the runsc binary.
 .PHONY: runsc
 
 runsc-plugin-stack:
-	@$(call build,-c opt $(PLUGIN_STACK_FLAGS) //runsc:runsc-plugin-stack)
+	@$(call build,//runsc:runsc-plugin-stack-build)
 .PHONY: runsc-plugin-stack
 
 debian: ## Builds the debian packages.
@@ -261,15 +259,11 @@ nogo-tests:
 	@$(call test,--test_tag_filters=nogo --build_tests_only //...)
 .PHONY: nogo-tests
 
-# For unit tests, we take everything in the root, pkg/... and tools/..., and
-# pull in all directories in runsc except runsc/container.
-#
-# FIXME(gvisor.dev/issue/10045): Need to fix broken tests.
-unit-tests: ## Local package unit tests in pkg/..., tools/.., etc.
-	@$(call test,--test_tag_filters=-nogo$(COMMA)-requires-kvm --build_tag_filters=-nogo$(COMMA)-network_plugins --test_env=CGROUPV2=$(CGROUPV2) -- //:all pkg/... tools/... runsc/... vdso/... sandboxexec/... examples/... test/runner/... test/trace/...)
+unit-tests: ## Run the package unit tests.
+	@$(call test,--config=unit-tests --test_env=CGROUPV2=$(CGROUPV2))
 .PHONY: unit-tests
 
-# See unit-tests: this includes runsc/container.
+# Include the runsc/container tests that require KVM.
 container-tests: ## Run all tests in runsc/container/...
 	@$(call test,--test_tag_filters=-nogo --test_env=CGROUPV2=$(CGROUPV2) runsc/container/...)
 .PHONY: container-tests
@@ -301,8 +295,7 @@ HOST_KERNEL ?= $(shell uname -r)
 #   make syscall-tests TARGETS=//test/syscalls:signalfd_test_runsc_systrap_shared OPTIONS=--nocache_test_results
 # To run multiple specific syscall tests:
 #   make syscall-tests TARGETS="//test/syscalls:signalfd_test_runsc_systrap_shared //test/syscalls:link_test_runsc_systrap_shared"
-# To run a single syscall test with the lockdep lock-order checker (use
-# BAZEL_OPTIONS, not OPTIONS, so the runtime under test is rebuilt):
+# To run a single syscall test with the lockdep lock-order checker:
 #   make syscall-tests TARGETS=//test/syscalls:signalfd_test_runsc_systrap_shared BAZEL_OPTIONS=--config=lockdep OPTIONS=--nocache_test_results
 # To run a single syscall test with the Go race detector in runsc and the Sentry:
 #   make syscall-tests TARGETS=//test/syscalls:signalfd_test_runsc_systrap_shared BAZEL_OPTIONS=--config=race OPTIONS=--nocache_test_results
@@ -316,8 +309,17 @@ HOST_KERNEL ?= $(shell uname -r)
 # (sudo make syscall-tests strips privileges, so use the sudo rule; ARGS are
 # gtest flags):
 #   make sudo TARGETS=//test/syscalls/linux:chown_test ARGS='--gtest_filter=*Root*'
+# The runner finds the matching runsc and Sentry in its Bazel runfiles.
+# Stage a runtime when the caller selects other binaries or an install path.
+ifneq (,$(strip $(STAGED_BINARIES) $(EXTRA_SIDECAR_TARGETS) $(filter-out //runsc,$(RUNSC_TARGET)) \
+                $(filter-out file,$(origin RUNTIME_BIN) $(origin RUNTIME_DIR))))
 syscall-tests: $(RUNTIME_BIN)
-	@$(call test,$(OPTIONS) --test_env=RUNTIME=$(RUNTIME_BIN) --test_env=GVISOR_SIDECAR_BINARIES_DIR=$(RUNTIME_DIR)/gvisor-bin --test_env=HOST_KERNEL=$(HOST_KERNEL) --cxxopt=-Werror $(PARTITIONS) $(if $(TARGETS),-- $(TARGETS),test/syscalls/... test/rtnetlink/...))
+syscall-tests: syscall_runtime_flags = --test_env=RUNTIME=$(RUNTIME_BIN) --test_env=GVISOR_SIDECAR_BINARIES_DIR=$(RUNTIME_DIR)/gvisor-bin
+endif
+# Syscall tests run test binaries built with KCFI. Build only the test targets,
+# so that Bazel does not also build each test binary without KCFI.
+syscall-tests:
+	@$(call test,$(OPTIONS) $(syscall_runtime_flags) --test_env=HOST_KERNEL=$(HOST_KERNEL) --cxxopt=-Werror --build_tests_only $(PARTITIONS) $(if $(TARGETS),-- $(TARGETS),test/syscalls/... test/rtnetlink/...))
 .PHONY: syscall-tests
 
 # `make syscall-test-boot-log` prints the newest runsc boot log written by a
@@ -355,8 +357,8 @@ endif
 .PHONY: moby-tests
 
 do-tests: $(RUNTIME_BIN)
-	@$(RUNTIME_BIN) --rootless do true
-	@$(RUNTIME_BIN) --rootless -network=none do true
+	@$(RUNTIME_BIN) --rootless --ignore-cgroups do true
+	@$(RUNTIME_BIN) --rootless --ignore-cgroups -network=none do true
 	@sudo $(RUNTIME_BIN) do true
 .PHONY: do-tests
 

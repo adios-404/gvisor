@@ -15,6 +15,7 @@
 package tcp
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -51,7 +52,7 @@ func newRACKTestContext(clock tcpip.Clock, resolution time.Duration) *rackTestCo
 		scoreboard: NewSACKScoreboard(1, 0),
 	}
 	ctx.snd.writeList.set = make(map[*segment]struct{})
-	ctx.snd.reorderTimer.init(clock, func() {})
+	ctx.snd.reorderTimer = newTestTimer(clock, func() {})
 	ctx.snd.rc.init(&ctx.snd, 0)
 	return ctx
 }
@@ -115,7 +116,7 @@ func TestRACKQuantizedClockPreventsPrematureLossAndSchedulesRecheck(t *testing.T
 
 	var timerFired bool
 	ctx.snd.reorderTimer.cleanup()
-	ctx.snd.reorderTimer.init(clock, func() { timerFired = true })
+	ctx.snd.reorderTimer = newTestTimer(clock, func() { timerFired = true })
 	if got := ctx.snd.rc.detectLoss(ack.rcvdTime); got != 0 {
 		t.Fatalf("detectLoss at ACK got %d losses, want 0", got)
 	}
@@ -146,6 +147,9 @@ func TestRACKQuantizedClockPreventsPrematureLossAndSchedulesRecheck(t *testing.T
 	ctx.snd.FastRecovery.Active = true
 	ctx.snd.SndNxt = 1
 	ctx.snd.SndCwnd = 0
+	if !ctx.snd.reorderTimer.consumeClockWake() {
+		t.Fatal("clock wake did not expire the reordering timer")
+	}
 	if err := ctx.snd.rc.reorderTimerExpired(); err != nil {
 		t.Fatalf("reorderTimerExpired failed: %v", err)
 	}
@@ -228,7 +232,7 @@ func TestRACKReorderTimerDeclaresLossOnFirstExpiry(t *testing.T) {
 
 	var timerFired bool
 	ctx.snd.reorderTimer.cleanup()
-	ctx.snd.reorderTimer.init(clock, func() { timerFired = true })
+	ctx.snd.reorderTimer = newTestTimer(clock, func() { timerFired = true })
 
 	// detectLoss must not declare loss while the uncertainty boundary has
 	// not elapsed, and must arm the timer through that boundary so that the
@@ -254,6 +258,9 @@ func TestRACKReorderTimerDeclaresLossOnFirstExpiry(t *testing.T) {
 	ctx.snd.FastRecovery.Active = true
 	ctx.snd.SndNxt = 1
 	ctx.snd.SndCwnd = 0
+	if !ctx.snd.reorderTimer.consumeClockWake() {
+		t.Fatal("clock wake did not expire the reordering timer")
+	}
 	if err := ctx.snd.rc.reorderTimerExpired(); err != nil {
 		t.Fatalf("reorderTimerExpired failed: %v", err)
 	}
@@ -390,6 +397,48 @@ func TestRACKRetransmissionTimestampWrap(t *testing.T) {
 	}
 }
 
+func TestRACKReorderingWindowSaturation(t *testing.T) {
+	ctx := newRACKTestContext(faketime.NewManualClock(), 0)
+	defer ctx.cleanup()
+	ctx.snd.ep.mu.Lock()
+	defer ctx.snd.ep.mu.Unlock()
+
+	const rtt = 100 * time.Millisecond
+	ctx.snd.rc.minRTT = rtt
+	ctx.snd.rtt.Lock()
+	ctx.snd.rtt.TCPRTTState.SRTT = rtt
+	ctx.snd.rtt.Unlock()
+
+	// Report one DSACK per round, including two after reaching the
+	// largest representable multiplier. The SRTT-capped window must
+	// stay open when another DSACK arrives at that limit.
+	for round := 1; round <= math.MaxUint8+1; round++ {
+		ctx.snd.SndUna = ctx.snd.SndNxt
+		ctx.snd.SndNxt.UpdateForward(1)
+		ctx.snd.rc.DSACKSeen = true
+		ctx.snd.rc.updateRACKReorderWindow()
+
+		mult := min(round+1, math.MaxUint8)
+		window := min(time.Duration(mult)*(rtt/4), rtt)
+		if r := &ctx.snd.rc; int(r.ReoWndIncr) != mult || r.ReoWnd != window {
+			t.Fatalf("after %d DSACK rounds: multiplier=%d, window=%s; want %d, %s", round, r.ReoWndIncr, r.ReoWnd, mult, window)
+		}
+		if round == math.MaxUint8 {
+			// The next DSACK must refresh persistence even though its
+			// multiplier is already saturated.
+			ctx.snd.rc.DSACKSeen = false
+			ctx.snd.rc.exitRecovery()
+			ctx.snd.rc.updateRACKReorderWindow()
+		}
+	}
+	if got, want := ctx.snd.rc.RTTSeq, ctx.snd.SndNxt; got != want {
+		t.Errorf("DSACK round boundary = %d, want %d", got, want)
+	}
+	if got, want := ctx.snd.rc.ReoWndPersist, int8(tcpRACKRecoveryThreshold); got != want {
+		t.Errorf("reordering window persistence = %d, want %d", got, want)
+	}
+}
+
 func TestRACKEqualTransmitTimeOrdersByEndSequence(t *testing.T) {
 	clock := faketime.NewManualClock()
 	ctx := newRACKTestContext(clock, 0)
@@ -487,13 +536,13 @@ func TestRACKPTODuration(t *testing.T) {
 			ctx.snd.rtt.TCPRTTState.SRTT = test.srtt
 			ctx.snd.rtt.Unlock()
 			var expirations int
-			ctx.snd.probeTimer.init(clock, func() {
-				if ctx.snd.probeTimer.checkExpiration() {
+			ctx.snd.probeTimer = newTestTimer(clock, func() {
+				if ctx.snd.probeTimer.consumeClockWake() {
 					expirations++
 				}
 			})
 			defer ctx.snd.probeTimer.cleanup()
-			ctx.snd.resendTimer.init(clock, func() {})
+			ctx.snd.resendTimer = newTestTimer(clock, func() {})
 			defer ctx.snd.resendTimer.cleanup()
 			if test.rto != 0 {
 				// Some of the RTO has already elapsed. Bound the PTO by the

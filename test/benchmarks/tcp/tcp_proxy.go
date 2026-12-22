@@ -34,6 +34,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/rand"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/link/fdbased"
@@ -53,6 +54,8 @@ var (
 	forward = flag.String("forward", "", "forwarding target")
 	client  = flag.Bool("client", false, "use netstack for dial")
 	server  = flag.Bool("server", false, "use netstack for listen")
+
+	retransmitsFile = flag.String("retransmits_file", "", "if specified, writes the number of TCP segments that the forwarding network stack retransmitted to the specified file on exit.")
 
 	// Netstack-specific options.
 	mtu                = flag.Int("mtu", 1280, "mtu for network stack")
@@ -92,6 +95,52 @@ func (*netImpl) listen(port uint16) (net.Listener, error) {
 func (*netImpl) printStats() {
 }
 
+// hostConns keeps every connection that dial opened with the host network
+// stack, so that retransmits can read the TCP_INFO of each one.
+type hostConns struct {
+	mu sync.Mutex
+	// +checklocks:mu
+	conns []net.Conn
+}
+
+// dial connects to addr with the host network stack.
+func (h *hostConns) dial(addr string) (net.Conn, error) {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.conns = append(h.conns, conn)
+	return conn, nil
+}
+
+// retransmits returns the number of TCP segments that the host network stack
+// retransmitted on all connections.
+func (h *hostConns) retransmits() (uint64, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var total uint64
+	for _, conn := range h.conns {
+		raw, err := conn.(*net.TCPConn).SyscallConn()
+		if err != nil {
+			return 0, err
+		}
+		var info *unix.TCPInfo
+		var infoErr error
+		if err := raw.Control(func(fd uintptr) {
+			info, infoErr = unix.GetsockoptTCPInfo(int(fd), unix.SOL_TCP, unix.TCP_INFO)
+		}); err != nil {
+			return 0, err
+		}
+		if infoErr != nil {
+			return 0, infoErr
+		}
+		total += uint64(info.Total_retrans)
+	}
+	return total, nil
+}
+
 const (
 	nicID   = 1       // Fixed.
 	bufSize = 4 << 20 // 4MB.
@@ -99,7 +148,7 @@ const (
 
 type netstackImpl struct {
 	s    *stack.Stack
-	addr tcpip.Address
+	addr netip.Addr
 	mode string
 }
 
@@ -157,36 +206,29 @@ func setupNetwork(ifaceName string, numChannels int) (fds []int, err error) {
 
 func newNetstackImpl(mode, probeFileName string) (*netstackImpl, func() error, error) {
 	// Parse details.
-	var parsedAddr tcpip.Address
-	if *useIpv6 {
-		parsedAddr = tcpip.AddrFrom16Slice(net.ParseIP(*addr).To16())
-	} else {
-		parsedAddr = tcpip.AddrFrom4Slice(net.ParseIP(*addr).To4())
+	parsedAddr, parseErr := netip.ParseAddr(*addr)
+	if parseErr != nil {
+		return nil, func() error { return nil }, parseErr
 	}
-	parsedBytes := parsedAddr.AsSlice()
-	var parsedDest tcpip.Address      // Filled in below.
-	var parsedMask tcpip.AddressMask  // Filled in below.
-	var parsedDest6 tcpip.Address     // Filled in below.
-	var parsedMask6 tcpip.AddressMask // Filled in below.
+	if parsedAddr.Zone() != "" {
+		return nil, func() error { return nil }, fmt.Errorf("unexpected IPv6 zone in %q", *addr)
+	}
+	if *useIpv6 {
+		parsedAddr = netip.AddrFrom16(parsedAddr.As16())
+	} else {
+		parsedAddr = parsedAddr.Unmap()
+		if !parsedAddr.Is4() {
+			return nil, func() error { return nil }, fmt.Errorf("expected IPv4 address, got %s", parsedAddr)
+		}
+	}
 	switch *mask {
-	case 8:
-		parsedDest = tcpip.AddrFrom4([4]byte{parsedBytes[0], 0, 0, 0})
-		parsedMask = tcpip.MaskFromBytes([]byte{0xff, 0, 0, 0})
-		parsedDest6 = tcpip.AddrFrom16Slice(append([]byte{parsedBytes[0]}, make([]byte, 15)...))
-		parsedMask6 = tcpip.MaskFromBytes(append([]byte{0xff}, make([]byte, 15)...))
-	case 16:
-		parsedDest = tcpip.AddrFrom4([4]byte{parsedBytes[0], parsedBytes[1], 0, 0})
-		parsedMask = tcpip.MaskFromBytes([]byte{0xff, 0xff, 0, 0})
-		parsedDest6 = tcpip.AddrFrom16Slice(append([]byte{parsedBytes[0], parsedBytes[1]}, make([]byte, 14)...))
-		parsedMask6 = tcpip.MaskFromBytes(append([]byte{0xff, 0xff}, make([]byte, 14)...))
-	case 24:
-		parsedDest = tcpip.AddrFrom4([4]byte{parsedBytes[0], parsedBytes[1], parsedBytes[2], 0})
-		parsedMask = tcpip.MaskFromBytes([]byte{0xff, 0xff, 0xff, 0})
-		parsedDest6 = tcpip.AddrFrom16Slice(append([]byte{parsedBytes[0], parsedBytes[1], parsedBytes[2]}, make([]byte, 13)...))
-		parsedMask6 = tcpip.MaskFromBytes(append([]byte{0xff, 0xff, 0xff}, make([]byte, 13)...))
+	case 8, 16, 24:
 	default:
-		// This is just laziness; we don't expect a different mask.
 		return nil, func() error { return nil }, fmt.Errorf("mask %d not supported", *mask)
+	}
+	subnet := netip.PrefixFrom(parsedAddr, *mask)
+	if !subnet.IsValid() {
+		return nil, func() error { return nil }, fmt.Errorf("invalid prefix length %d for %s", *mask, parsedAddr)
 	}
 
 	var probeFile *os.File
@@ -264,32 +306,14 @@ func newNetstackImpl(mode, probeFileName string) (*netstackImpl, func() error, e
 	}
 	protocolAddr := tcpip.ProtocolAddress{
 		Protocol:          proto,
-		AddressWithPrefix: parsedAddr.WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(parsedAddr),
 	}
 	if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
 		return nil, probeFile.Close, fmt.Errorf("error adding IP address %+v to %q: %s", protocolAddr, *iface, err)
 	}
 
-	subnet4, err := tcpip.NewSubnet(parsedDest, parsedMask)
-	if err != nil {
-		return nil, probeFile.Close, fmt.Errorf("tcpip.Subnet(%s, %s): %s", parsedDest, parsedMask, err)
-	}
-	subnet6, err := tcpip.NewSubnet(parsedDest6, parsedMask6)
-	if err != nil {
-		return nil, probeFile.Close, fmt.Errorf("tcpip.Subnet(%s, %s): %s", parsedDest, parsedMask, err)
-	}
-
-	// Add default route; we only support
-	s.SetRouteTable([]tcpip.Route{
-		{
-			Destination: subnet4,
-			NIC:         nicID,
-		},
-		{
-			Destination: subnet6,
-			NIC:         nicID,
-		},
-	})
+	// Route the configured network through the device.
+	s.SetRouteTable([]tcpip.Route{{Destination: subnet.Masked(), NIC: nicID}})
 
 	// Set protocol options.
 	{
@@ -333,7 +357,7 @@ func newNetstackImpl(mode, probeFileName string) (*netstackImpl, func() error, e
 func (n *netstackImpl) dial(remote netip.AddrPort) (net.Conn, error) {
 	addr := tcpip.FullAddress{
 		NIC:  nicID,
-		Addr: tcpip.AddrFrom16(remote.Addr().As16()),
+		Addr: netip.AddrFrom16(remote.Addr().As16()),
 		Port: remote.Port(),
 	}
 	proto := ipv4.ProtocolNumber
@@ -456,7 +480,9 @@ func main() {
 		in = n
 	}
 	var out impl = &netImpl{}
-	dial := func() (net.Conn, error) { return net.Dial("tcp", *forward) }
+	var host hostConns
+	dial := func() (net.Conn, error) { return host.dial(*forward) }
+	retransmits := host.retransmits
 	if *client {
 		n, cleanup, err := newNetstackImpl("client", *clientTCPProbeFile)
 		if err != nil {
@@ -465,6 +491,7 @@ func main() {
 		defer cleanup()
 		out = n
 		dial = func() (net.Conn, error) { return n.dial(target) }
+		retransmits = func() (uint64, error) { return n.s.Stats().TCP.Retransmits.Value(), nil }
 	}
 
 	// Dial forward before binding.
@@ -534,6 +561,16 @@ func main() {
 
 	// Wait for the SIGTERM notifying us to stop.
 	<-sigs
+
+	if *retransmitsFile != "" {
+		n, err := retransmits()
+		if err != nil {
+			log.Fatalf("Unable to count retransmits: %v", err)
+		}
+		if err := os.WriteFile(*retransmitsFile, []byte(fmt.Sprintf("%d\n", n)), 0644); err != nil {
+			log.Fatalf("Unable to write retransmits file: %v", err)
+		}
+	}
 
 	if *memprofile != "" {
 		f, err := os.Create(*memprofile)

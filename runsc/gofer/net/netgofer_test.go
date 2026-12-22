@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"strings"
@@ -49,10 +50,10 @@ import (
 )
 
 var (
-	testServerAddr4 = tcpip.AddrFrom4([4]byte{198, 51, 100, 1})
-	testClientAddr4 = tcpip.AddrFrom4([4]byte{198, 51, 100, 2})
-	testServerAddr6 = tcpip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1})
-	testClientAddr6 = tcpip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2})
+	testServerAddr4 = netip.AddrFrom4([4]byte{198, 51, 100, 1})
+	testClientAddr4 = netip.AddrFrom4([4]byte{198, 51, 100, 2})
+	testServerAddr6 = netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1})
+	testClientAddr6 = netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2})
 )
 
 type halfClosePipeConn struct {
@@ -171,7 +172,7 @@ func dialLoopback(ctx context.Context, network, addr string) (net.Conn, error) {
 		return nil, err
 	}
 	loopbackHost := "127.0.0.1"
-	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+	if ip, err := netip.ParseAddr(host); err == nil && ip.Unmap().Is6() {
 		loopbackHost = "::1"
 	}
 	dialer := net.Dialer{
@@ -225,7 +226,7 @@ func startUDPEchoServer(t *testing.T, wantReq, wantResp []byte) (targetAddr tcpi
 	return startUDPEchoServerOn(t, "udp", "127.0.0.1:0", testServerAddr4, wantReq, wantResp)
 }
 
-func startUDPEchoServerOn(t *testing.T, network, listenAddr string, targetIP tcpip.Address, wantReq, wantResp []byte) (targetAddr tcpip.FullAddress, serverErr <-chan error) {
+func startUDPEchoServerOn(t *testing.T, network, listenAddr string, targetIP netip.Addr, wantReq, wantResp []byte) (targetAddr tcpip.FullAddress, serverErr <-chan error) {
 	t.Helper()
 	pc, err := net.ListenPacket(network, listenAddr)
 	if err != nil {
@@ -293,11 +294,11 @@ func newTestClientStackWithOptions(t *testing.T, clientFD int, allowExternalLoop
 	for _, pa := range []tcpip.ProtocolAddress{
 		{
 			Protocol:          ipv4.ProtocolNumber,
-			AddressWithPrefix: tcpip.AddressWithPrefix{Address: testClientAddr4, PrefixLen: 24},
+			AddressWithPrefix: netip.PrefixFrom(testClientAddr4, 24),
 		},
 		{
 			Protocol:          ipv6.ProtocolNumber,
-			AddressWithPrefix: tcpip.AddressWithPrefix{Address: testClientAddr6, PrefixLen: 64},
+			AddressWithPrefix: netip.PrefixFrom(testClientAddr6, 64),
 		},
 	} {
 		if err := st.AddProtocolAddress(1, pa, stack.AddressProperties{}); err != nil {
@@ -410,6 +411,35 @@ func verifyUDPEchoRoundTripProto(t *testing.T, clientStack *stack.Stack, targetA
 	}
 }
 
+// TestRunProxyModeExitsWhenPeerClosedBeforeStart verifies that runProxyMode
+// exits cleanly when the sandbox end of the UDS is already closed at startup.
+func TestRunProxyModeExitsWhenPeerClosedBeforeStart(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("unix.Socketpair() failed: %v", err)
+	}
+	_ = unix.Close(fds[1])
+
+	n := &Netgofer{
+		udsFD:          fds[0],
+		mtu:            DefaultMTU,
+		applyCaps:      false,
+		disableSeccomp: true,
+	}
+	proxyExit := make(chan subcommands.ExitStatus, 1)
+	go func() {
+		proxyExit <- n.runProxyMode(&config.Config{RXChecksumOffload: true})
+	}()
+	select {
+	case status := <-proxyExit:
+		if status != subcommands.ExitSuccess {
+			t.Errorf("runProxyMode() = %v, want %v", status, subcommands.ExitSuccess)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("runProxyMode() did not exit with the UDS peer already closed")
+	}
+}
+
 func TestRunProxyModeEndToEnd(t *testing.T) {
 	wantReq := []byte("ping from sandbox over UDS proxy")
 	wantResp := []byte("pong from host TCP server")
@@ -460,7 +490,7 @@ func TestRunProxyModeEndToEnd(t *testing.T) {
 }
 
 func TestRunProxyModeAllowLoopback(t *testing.T) {
-	loopbackDNSAddr := tcpip.AddrFrom4([4]byte{127, 0, 0, 11})
+	loopbackDNSAddr := netip.AddrFrom4([4]byte{127, 0, 0, 11})
 
 	t.Run("disallowed_by_default", func(t *testing.T) {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -550,7 +580,6 @@ func TestRunProxyModeAllowLoopback(t *testing.T) {
 func TestRunProxyModeWithSeccomp(t *testing.T) {
 	if os.Getenv("NETGOFER_SECCOMP_CHILD") == "1" {
 		log.SetLevel(log.Info)
-		waitForStartupGoroutines()
 		beforeSeccompChild()
 		n := &Netgofer{
 			udsFD:          3,
@@ -787,9 +816,9 @@ func TestProxyRejectsDisallowedDestinations(t *testing.T) {
 	allowedUDPAddr, allowedUDPErr := startUDPEchoServer(t, wantAllowedUDPReq, wantAllowedUDPResp)
 	allowedAddrStr := net.JoinHostPort(allowedUDPAddr.Addr.String(), fmt.Sprintf("%d", allowedUDPAddr.Port))
 
-	localInterfaceAddr := tcpip.AddrFrom4([4]byte{198, 51, 100, 99})
+	localInterfaceAddr := netip.AddrFrom4([4]byte{198, 51, 100, 99})
 	ef, err := egressfilter.New(egressfilter.Options{
-		LocalAddrs: []net.IP{net.IPv4(198, 51, 100, 99)},
+		LocalAddrs: []netip.Addr{localInterfaceAddr},
 	})
 	if err != nil {
 		t.Fatalf("egressfilter.New: %v", err)
@@ -816,19 +845,19 @@ func TestProxyRejectsDisallowedDestinations(t *testing.T) {
 	cases := []struct {
 		name     string
 		netProto tcpip.NetworkProtocolNumber
-		addr     tcpip.Address
+		addr     netip.Addr
 		udpPort  uint16
 	}{
 		{
 			name:     "ipv4_current_network_subnet",
 			netProto: ipv4.ProtocolNumber,
-			addr:     tcpip.AddrFrom4([4]byte{0, 0, 0, 1}),
+			addr:     netip.AddrFrom4([4]byte{0, 0, 0, 1}),
 			udpPort:  udpPort4,
 		},
 		{
 			name:     "ipv4_link_local_unicast",
 			netProto: ipv4.ProtocolNumber,
-			addr:     tcpip.AddrFrom4([4]byte{169, 254, 169, 254}),
+			addr:     netip.AddrFrom4([4]byte{169, 254, 169, 254}),
 			udpPort:  udpPort4,
 		},
 		{
@@ -840,7 +869,7 @@ func TestProxyRejectsDisallowedDestinations(t *testing.T) {
 		{
 			name:     "ipv6_link_local_unicast",
 			netProto: ipv6.ProtocolNumber,
-			addr:     tcpip.AddrFrom16([16]byte{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}),
+			addr:     netip.AddrFrom16([16]byte{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}),
 			udpPort:  udpPort6,
 		},
 	}

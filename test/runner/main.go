@@ -110,6 +110,12 @@ func getSetupContainerPath() string {
 	return setupContainer
 }
 
+func runscCommand(args ...string) *exec.Cmd {
+	cmd := exec.Command(specutils.ExePath, args...)
+	cmd.Env = append(os.Environ(), "GOMAXPROCS=2")
+	return cmd
+}
+
 // wrapInSetupContainer configures the already-owned namespaces before exec.
 func wrapInSetupContainer(cmd *exec.Cmd) {
 	cmd.Path = getSetupContainerPath()
@@ -321,7 +327,7 @@ func printOne(dir string, file string, html bool, postfix string) {
 	}
 	args = append(args, "--", file)
 	var stderr bytes.Buffer
-	cmd := exec.Command(specutils.ExePath, args...)
+	cmd := runscCommand(args...)
 	cmd.Stdout = w
 	cmd.Stderr = &stderr
 	err = cmd.Run()
@@ -348,7 +354,7 @@ func prepareSave(args []string, undeclaredOutputsDir string, index int) ([]strin
 func deleteSandbox(args []string, id string) error {
 	deleteArgs := append(args, "delete", "-force=true", id)
 	log.Infof("Executing: %v", append([]string{specutils.ExePath}, deleteArgs...))
-	deleteCmd := exec.Command(specutils.ExePath, deleteArgs...)
+	deleteCmd := runscCommand(deleteArgs...)
 	if err := deleteCmd.Run(); err != nil {
 		return fmt.Errorf("delete error: %v", err)
 	}
@@ -443,7 +449,24 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		args = append(args, "-net-raw")
 	}
 	if *overlay {
-		args = append(args, "-overlay2=all:dir=/tmp")
+		// Writable backing files on the gofer's root mount can prevent its
+		// read-only remount. Keep them on the test scratch mount.
+		dir := testutil.TmpDir()
+		if strings.ContainsAny(dir, ":,") {
+			// The overlay2 flag reserves ':' and ','. Give scratch a path
+			// that the flag can represent without changing the backing mount.
+			aliasDir, err := os.MkdirTemp("/tmp", "overlay-")
+			if err != nil {
+				return err
+			}
+			defer os.RemoveAll(aliasDir)
+			alias := filepath.Join(aliasDir, "scratch")
+			if err := os.Symlink(dir, alias); err != nil {
+				return err
+			}
+			dir = alias
+		}
+		args = append(args, "-overlay2=all:dir="+dir)
 	} else {
 		args = append(args, "-overlay2=none")
 	}
@@ -567,7 +590,7 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		createArgs = append(createArgs, "-pid-file", filepath.Join(testLogDir, "pid"), "--bundle", bundleDir, id)
 		defer os.Remove(filepath.Join(testLogDir, "pid"))
 		log.Infof("Executing: %v", append([]string{specutils.ExePath}, createArgs...))
-		createCmd := exec.Command(specutils.ExePath, createArgs...)
+		createCmd := runscCommand(createArgs...)
 		createCmd.ExtraFiles = extraFiles
 		createCmd.SysProcAttr = sysProcAttr
 		if *limitPorts {
@@ -611,7 +634,7 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		cmdArgs = append(cmdArgs, "--bundle", bundleDir, id)
 	}
 	log.Infof("Executing: %v", append([]string{specutils.ExePath}, cmdArgs...))
-	cmd := exec.Command(specutils.ExePath, cmdArgs...)
+	cmd := runscCommand(cmdArgs...)
 	if *waitForPid == 0 {
 		cmd.ExtraFiles = extraFiles
 	}
@@ -639,7 +662,7 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		dArgs = append(dArgs, "debug", "--stacks", id)
 		log.Infof("Executing: %v", append([]string{specutils.ExePath}, dArgs...))
 		go func(dArgs []string) {
-			debug := exec.Command(specutils.ExePath, dArgs...)
+			debug := runscCommand(dArgs...)
 			debug.Stdout = os.Stdout
 			debug.Stderr = os.Stderr
 			debug.Run()
@@ -658,7 +681,7 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 			fmt.Sprintf("--signal=%d", unix.SIGTERM),
 			id)
 		log.Infof("Executing: %v", append([]string{specutils.ExePath}, dArgs...))
-		signal := exec.Command(specutils.ExePath, dArgs...)
+		signal := runscCommand(dArgs...)
 		signal.Stdout = os.Stdout
 		signal.Stderr = os.Stderr
 		signal.Run()
@@ -705,7 +728,7 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 			restoreArgs = append(restoreArgs, passFDArgs...)
 			restoreArgs = append(restoreArgs, "--image-path", currentRestoreDir, "--bundle", bundleDir, id)
 			log.Infof("Executing: %v", append([]string{specutils.ExePath}, restoreArgs...))
-			restoreCmd := exec.Command(specutils.ExePath, restoreArgs...)
+			restoreCmd := runscCommand(restoreArgs...)
 			restoreCmd.ExtraFiles = extraFiles
 			restoreCmd.SysProcAttr = sysProcAttr
 			if *container || *network == "host" || (restoreCmd.SysProcAttr.Cloneflags&unix.CLONE_NEWNET != 0) {
@@ -742,7 +765,7 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 			}
 			waitArgs := append(args, "wait", id)
 			log.Infof("Executing: %v", append([]string{specutils.ExePath}, waitArgs...))
-			waitCmd := exec.Command(specutils.ExePath, waitArgs...)
+			waitCmd := runscCommand(waitArgs...)
 			waitCmd.SysProcAttr = sysProcAttr
 			waitCmd.Stderr = os.Stderr
 
@@ -860,6 +883,7 @@ func isWarning(line string) bool {
 
 	// Caused by properties of the host that runsc doesn't necessarily control.
 	case strings.Contains(line, "Host limit is lower than recommended"):
+	case strings.Contains(line, "Cannot seal the code and the read-only data of the Sentry"):
 
 	// TODO(gvisor.dev/issue/13542): Disabling arm64 PAC fails and generates a warning on kernels
 	// before 5.13.
@@ -964,7 +988,7 @@ func setupHostFifoTree(spec *specs.Spec) (cleanup func(), err error) {
 
 	// Individual attach points for each pipe to test mounts that attach
 	// directly to the pipe.
-	for _, name := range []string{"in", "out"} {
+	for _, name := range []string{"in", "out", "idle"} {
 		spec.Mounts = append(spec.Mounts, specs.Mount{
 			Destination: filepath.Join("/tmp/pipes-attach", name),
 			Source:      filepath.Join(fifoDir, name),

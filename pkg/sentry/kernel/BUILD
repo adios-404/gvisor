@@ -101,7 +101,7 @@ declare_mutex(
     prefix = "fdTable",
 )
 
-declare_mutex(
+declare_rwmutex(
     name = "fs_context_mutex",
     out = "fs_context_mutex.go",
     package = "kernel",
@@ -436,6 +436,7 @@ go_test(
     size = "small",
     srcs = [
         "fd_table_test.go",
+        "fs_context_test.go",
         "kcov_test.go",
         "kernel_idle_test.go",
         "kernel_restore_test.go",
@@ -460,11 +461,15 @@ go_test(
         "//pkg/sentry/arch",
         "//pkg/sentry/checkpoint",
         "//pkg/sentry/contexttest",
+        "//pkg/sentry/fsimpl/kernfs",
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/kernel/sched",
         "//pkg/sentry/ktime",
         "//pkg/sentry/limits",
+        "//pkg/sentry/memmap",
+        "//pkg/sentry/mm",
         "//pkg/sentry/pgalloc",
+        "//pkg/sentry/platform",
         "//pkg/sentry/seccheck",
         "//pkg/sentry/seccheck/points:points_go_proto",
         "//pkg/sentry/state/stateio",

@@ -14,8 +14,7 @@
 
 // Package licensecheck audits the licenses of gVisor's external dependencies.
 //
-// Dependencies are enumerated by asking Bazel (`make mod`, which wraps `bazel
-// mod` in the dockerized build environment): the root module's direct
+// Dependencies are enumerated with `bazel mod`: the root module's direct
 // bazel_deps, the http_archive/http_file repos declared in MODULE.bazel, and
 // the Go repos imported from the go_deps extension, unioned with go.mod's
 // requirements, plus the user-mode archives exposed by the QEMU toolchain.
@@ -24,9 +23,9 @@
 // it, and records it in a YAML file. Verify checks that the YAML file has an
 // entry for every dependency, without fetching any licenses.
 //
-// Entries whose license cannot be fetched automatically (e.g.
-// @google_root_pem) are maintained by hand: Fetch preserves an existing entry
-// whenever fetching fails. Explicit license_source notices are re-fetched on
+// Entries whose license cannot be fetched automatically are maintained by
+// hand: Fetch preserves an existing entry whenever fetching fails. Explicit
+// license_source notices are re-fetched on
 // every audit and fail closed if the notice or its artifact binding is invalid.
 // Terms audited from the artifact itself are retained while its pin matches.
 package licensecheck
@@ -46,7 +45,6 @@ import (
 	"os/exec"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -63,6 +61,9 @@ type Paths struct {
 	GoMod  string
 	YAML   string
 	Policy string
+
+	// BazelMod runs module queries. If nil, the checker uses bazel mod.
+	BazelMod BazelMod
 }
 
 // Entry records the license of a single dependency.
@@ -104,24 +105,24 @@ const (
 )
 
 // knownLicenses is the set of known license identifiers.
-var knownLicenses = map[License]bool{
-	apache2:     true,
-	apache2LLVM: true,
-	bsd2:        true,
-	bsd3:        true,
-	bsd4:        true,
-	cc0:         true,
-	gpl2:        true,
-	gpl3:        true,
-	isc:         true,
-	lgpl21:      true,
-	lgpl3:       true,
-	mit:         true,
-	mpl2:        true,
-	ncsa:        true,
-	spencer94:   true,
-	unlicense:   true,
-	noAssertion: true,
+var knownLicenses = map[License]struct{}{
+	apache2:     {},
+	apache2LLVM: {},
+	bsd2:        {},
+	bsd3:        {},
+	bsd4:        {},
+	cc0:         {},
+	gpl2:        {},
+	gpl3:        {},
+	isc:         {},
+	lgpl21:      {},
+	lgpl3:       {},
+	mit:         {},
+	mpl2:        {},
+	ncsa:        {},
+	spencer94:   {},
+	unlicense:   {},
+	noAssertion: {},
 }
 
 // Licenses is the sorted set of licenses that apply to a dependency. It
@@ -206,8 +207,9 @@ func (d dep) source() string {
 const (
 	yamlHeader = `# Licenses of gVisor's external dependencies, as declared in MODULE.bazel and
 # go.mod.
-# Regenerate with: make run TARGETS=//tools/licensecheck/main:licensecheck ARGS=--mode=fetch
-# Check completeness with ARGS=--mode=verify.
+# Regenerate with: bazel run //tools/licensecheck/main:licensecheck -- --mode=fetch
+# In the Make builder, use: make license-check ARGS=--mode=fetch
+# Check completeness with: make license-check
 # Entries whose license cannot be fetched automatically are maintained by hand and preserved
 # by --mode=fetch, so you can hand-edit the file for these.
 # license_source selects an immutable upstream notice for a pinned binary artifact;
@@ -247,7 +249,10 @@ func fetch(p Paths, deps []dep) error {
 		e := oldByName[d.name]
 		// Discovery emits only known licenses. Check any other recorded
 		// terms before discovery can overwrite a reviewed or malformed entry.
-		if !slices.ContainsFunc(e.License, func(l License) bool { return !knownLicenses[l] }) {
+		if !slices.ContainsFunc(e.License, func(l License) bool {
+			_, ok := knownLicenses[l]
+			return !ok
+		}) {
 			continue
 		}
 		if problems := verifyProblems([]dep{d}, []Entry{e}); len(problems) != 0 {
@@ -352,7 +357,7 @@ func Verify(p Paths) error {
 	}
 	problems := append(verifyProblems(deps, entries), CheckPolicy(entries, policy)...)
 	if len(problems) > 0 {
-		sort.Strings(problems)
+		slices.Sort(problems)
 		for _, problem := range problems {
 			fmt.Fprintln(os.Stderr, problem)
 		}
@@ -373,9 +378,9 @@ func verifyProblems(deps []dep, entries []Entry) []string {
 		}
 		byName[e.Dependency] = e
 	}
-	depSet := make(map[string]bool)
+	depSet := make(map[string]struct{})
 	for _, d := range deps {
-		depSet[d.name] = true
+		depSet[d.name] = struct{}{}
 		e, ok := byName[d.name]
 		switch {
 		case !ok:
@@ -398,7 +403,7 @@ func verifyProblems(deps []dep, entries []Entry) []string {
 			}
 			hasLicenseRef := false
 			for i, license := range e.License {
-				if !knownLicenses[license] {
+				if _, ok := knownLicenses[license]; !ok {
 					// SPDX 2.3, Annex D: a local reference ends in a nonempty idstring.
 					const idChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-"
 					id, ok := strings.CutPrefix(string(license), "LicenseRef-")
@@ -427,7 +432,7 @@ func verifyProblems(deps []dep, entries []Entry) []string {
 		}
 	}
 	for name := range byName {
-		if !depSet[name] {
+		if _, ok := depSet[name]; !ok {
 			problems = append(problems, fmt.Sprintf("stale entry for %s, which is no longer a dependency", name))
 		}
 	}
@@ -441,7 +446,10 @@ type repoRef struct {
 
 // enumerate returns all external dependencies, sorted by name.
 func enumerate(p Paths) ([]dep, error) {
-	graphOut, err := makeMod("graph", "--depth", "1", "--extension_info=all", "--output", "json")
+	if p.BazelMod == nil {
+		p.BazelMod = NewBazelMod()
+	}
+	graphOut, err := p.BazelMod("graph", "--depth", "1", "--extension_info=all", "--output", "json")
 	if err != nil {
 		return nil, err
 	}
@@ -449,16 +457,15 @@ func enumerate(p Paths) ([]dep, error) {
 	if err != nil {
 		return nil, err
 	}
-	refs, err := graph.repoRefs()
+	refs, err := graph.repoRefs(p.BazelMod)
 	if err != nil {
 		return nil, err
 	}
-	refNames := make([]string, 0, len(refs)+1)
-	refNames = append(refNames, "show_repo")
+	refNames := make([]string, 0, len(refs))
 	for _, r := range refs {
 		refNames = append(refNames, r.ref)
 	}
-	showOut, err := makeMod(refNames...)
+	showOut, err := p.BazelMod("show_repo", refNames...)
 	if err != nil {
 		return nil, err
 	}
@@ -513,7 +520,7 @@ func enumerate(p Paths) ([]dep, error) {
 	for path, version := range goVersions {
 		deps = append(deps, dep{name: path, kind: kindGoModule, version: version})
 	}
-	sort.Slice(deps, func(i, j int) bool { return deps[i].name < deps[j].name })
+	slices.SortFunc(deps, func(a, b dep) int { return strings.Compare(a.name, b.name) })
 	for i := 1; i < len(deps); i++ {
 		if deps[i].name == deps[i-1].name {
 			return nil, fmt.Errorf("duplicate dependency name %q", deps[i].name)
@@ -523,12 +530,8 @@ func enumerate(p Paths) ([]dep, error) {
 }
 
 // readRepoMapping asks Bazel for apparent-to-canonical repository names.
-func readRepoMapping(repo string) (map[string]string, error) {
-	if repo == "" {
-		// Preserve the empty root repository argument through make's shell.
-		repo = "''"
-	}
-	out, err := makeMod("dump_repo_mapping", repo)
+func (mod BazelMod) readRepoMapping(repo string) (map[string]string, error) {
+	out, err := mod("dump_repo_mapping", repo)
 	if err != nil {
 		return nil, err
 	}
@@ -561,16 +564,25 @@ func qemuUserRepoRefs(mapping map[string]string) ([]repoRef, error) {
 	return refs, nil
 }
 
-// makeMod runs `make mod TARGETS="..."`, which wraps `bazel mod`.
-var makeMod = func(args ...string) (string, error) {
-	cmd := exec.Command("make", "-s", "mod", "OPTIONS=", "TARGETS="+strings.Join(args, " "))
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("cannot run make mod %s: %w\n%s", strings.Join(args, " "), err, stderr.String())
+// BazelMod queries the module graph selected by the caller.
+type BazelMod func(subcommand string, args ...string) (string, error)
+
+// NewBazelMod returns a query function using the supplied command and options.
+// With no command, it runs bazel mod.
+func NewBazelMod(command ...string) BazelMod {
+	if len(command) == 0 {
+		command = []string{"bazel", "mod"}
 	}
-	return stdout.String(), nil
+	return func(subcommand string, args ...string) (string, error) {
+		cmd := exec.Command(command[0], slices.Concat(command[1:], []string{subcommand}, args)...)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			return "", fmt.Errorf("cannot run bazel mod %s: %w\n%s", subcommand, err, stderr.String())
+		}
+		return stdout.String(), nil
+	}
 }
 
 // modGraph is the subset of `bazel mod graph --output json` that enumerate
@@ -587,7 +599,7 @@ type modGraph struct {
 }
 
 // repoRefs selects source dependencies imported by the root module.
-func (graph *modGraph) repoRefs() ([]repoRef, error) {
+func (graph *modGraph) repoRefs(mod BazelMod) ([]repoRef, error) {
 	var refs []repoRef
 	for _, m := range graph.Dependencies {
 		refs = append(refs, repoRef{m.Key, m.Name})
@@ -601,10 +613,12 @@ func (graph *modGraph) repoRefs() ([]repoRef, error) {
 			// The public LLVM source extension supplies linked Clang libraries.
 		case strings.HasSuffix(u.Key, "%go_deps"):
 			// Go repos imported from the gazelle go_deps extension.
+		case strings.HasSuffix(u.Key, "%pip"):
+			return nil, fmt.Errorf("pip extension %s requires wheel license auditing", u.Key)
 		case strings.HasSuffix(u.Key, "//qemu/extension:qemu.bzl%qemu"):
 			// The public user toolchain refers to indirect archive repos. Audit
 			// its complete user-mode family, including unselected architectures.
-			root, err := readRepoMapping("")
+			root, err := mod.readRepoMapping("")
 			if err != nil {
 				return nil, err
 			}
@@ -612,7 +626,7 @@ func (graph *modGraph) repoRefs() ([]repoRef, error) {
 			if hub == "" {
 				return nil, errors.New("QEMU user toolchain repository is not imported")
 			}
-			mapping, err := readRepoMapping(hub)
+			mapping, err := mod.readRepoMapping(hub)
 			if err != nil {
 				return nil, err
 			}
@@ -623,7 +637,7 @@ func (graph *modGraph) repoRefs() ([]repoRef, error) {
 			refs = append(refs, qemuRefs...)
 			continue
 		default:
-			// Toolchain extensions (crosstool, python, go_sdk, ...) are not audited.
+			// Toolchain extensions (python, go_sdk, ...) are not audited.
 			continue
 		}
 		for _, r := range u.UsedRepos {
@@ -694,7 +708,7 @@ func parseShowRepos(out string) (map[string]repoInfo, error) {
 			end = headers[i+1][0]
 		}
 		info := repoInfo{attrs: make(map[string][]string)}
-		for _, line := range strings.Split(out[h[1]:end], "\n") {
+		for line := range strings.SplitSeq(out[h[1]:end], "\n") {
 			if strings.HasPrefix(line, "#") {
 				continue
 			}
@@ -734,7 +748,7 @@ func pickURL(urls []string) string {
 
 // repoSHA256 returns the hex sha256 that Bazel pins for an archive repo,
 // from its sha256 or "sha256-"-prefixed integrity attribute.
-// Empty string if the repo is unpinned (e.g. @google_root_pem).
+// Empty string if the repo is unpinned.
 func repoSHA256(r repoInfo) string {
 	if s := r.first("sha256"); s != "" {
 		return s
@@ -1122,13 +1136,13 @@ func ReadPolicy(path string) (*Policy, error) {
 // neither all in policy.AllowedLicenses nor covered by an exception, and for
 // every malformed, stale, or unnecessary exception.
 func CheckPolicy(entries []Entry, policy *Policy) []string {
-	allowed := make(map[License]bool)
+	allowed := make(map[License]struct{})
 	for _, license := range policy.AllowedLicenses {
-		allowed[license] = true
+		allowed[license] = struct{}{}
 	}
 	conforms := func(l Licenses) bool {
 		for _, license := range l {
-			if !allowed[license] {
+			if _, ok := allowed[license]; !ok {
 				return false
 			}
 		}
@@ -1139,12 +1153,12 @@ func CheckPolicy(entries []Entry, policy *Policy) []string {
 		byName[e.Dependency] = e
 	}
 	var problems []string
-	exceptions := make(map[string]bool)
+	exceptions := make(map[string]struct{})
 	for i, x := range policy.Exceptions {
-		if exceptions[x.Dependency] {
+		if _, ok := exceptions[x.Dependency]; ok {
 			problems = append(problems, fmt.Sprintf("duplicate exception for %s", x.Dependency))
 		}
-		exceptions[x.Dependency] = true
+		exceptions[x.Dependency] = struct{}{}
 		if i > 0 && policy.Exceptions[i-1].Dependency >= x.Dependency {
 			problems = append(problems, fmt.Sprintf("exceptions are not sorted by dependency at %s", x.Dependency))
 		}
@@ -1162,7 +1176,7 @@ func CheckPolicy(entries []Entry, policy *Policy) []string {
 		}
 	}
 	for _, e := range entries {
-		if !conforms(e.License) && !exceptions[e.Dependency] {
+		if _, ok := exceptions[e.Dependency]; !conforms(e.License) && !ok {
 			problems = append(problems, fmt.Sprintf("%s uses disallowed licenses %v and has no exception in the policy", e.Dependency, e.License))
 		}
 	}

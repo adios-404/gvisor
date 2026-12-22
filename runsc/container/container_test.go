@@ -25,6 +25,7 @@ import (
 	"math"
 	"math/rand"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path"
@@ -700,8 +701,15 @@ func TestGetNetworkConfig(t *testing.T) {
 			if err != nil {
 				t.Fatalf("error calling GetNetworkConfig: %v", err)
 			}
-			if len(networkArgs.LoopbackLinks) == 0 {
-				t.Error("network config loopback links is empty, want not empty")
+			if got, want := len(networkArgs.LoopbackLinks), 1; got != want {
+				t.Fatalf("network config loopback links: got %d, want %d", got, want)
+			}
+			want := []netip.Prefix{
+				netip.MustParsePrefix("127.0.0.1/8"),
+				netip.MustParsePrefix("::1/128"),
+			}
+			if got := networkArgs.LoopbackLinks[0].Addresses; !slices.Equal(got, want) {
+				t.Errorf("network config loopback addresses: got %v, want %v", got, want)
 			}
 		})
 	}
@@ -4823,6 +4831,60 @@ func TestRlimitsExec(t *testing.T) {
 	}
 }
 
+// TestSpecMemoryLimitWithoutCgroup checks that `/proc/meminfo` reports the
+// memory limit of the spec when the sandbox has no cgroup.
+func TestSpecMemoryLimitWithoutCgroup(t *testing.T) {
+	const memLimit = 512 << 20
+	hostMem, err := hostos.TotalSystemMemory()
+	if err != nil {
+		t.Fatalf("cannot get host memory: %v", err)
+	}
+	if hostMem <= memLimit {
+		t.Skipf("host memory (%d bytes) is not above the limit (%d bytes)", hostMem, memLimit)
+	}
+
+	spec, conf := sleepSpecConf(t)
+	spec.Linux = &specs.Linux{
+		Resources: &specs.LinuxResources{
+			Memory: &specs.LinuxMemory{Limit: int64Ptr(memLimit)},
+		},
+	}
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	}
+	cont, err := New(conf, args)
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer cont.Destroy()
+	if cont.Sandbox.CgroupJSON.Cgroup != nil {
+		t.Fatalf("sandbox has a cgroup")
+	}
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+
+	out, err := executeCombinedOutput(conf, cont, nil, "/bin/grep", "MemTotal:", "/proc/meminfo")
+	if err != nil {
+		t.Fatalf("cannot read /proc/meminfo: %v, output: %s", err, out)
+	}
+	var memTotalKB uint64
+	if _, err := fmt.Sscanf(string(out), "MemTotal: %d kB", &memTotalKB); err != nil {
+		t.Fatalf("cannot parse %q: %v", out, err)
+	}
+	if got, want := memTotalKB, uint64(memLimit/1024); got != want {
+		t.Errorf("MemTotal is %d kB, expected %d kB", got, want)
+	}
+}
+
 // TestUsage checks that usage generates the expected memory usage.
 func TestUsage(t *testing.T) {
 	spec, conf := sleepSpecConf(t)
@@ -5271,7 +5333,57 @@ func TestFDPassingRun(t *testing.T) {
 		t.Fatalf("error creating pipes: %v", err)
 	}
 	defer cleanup()
+	testFDPassingRun(t, guestRead, hostWrite, hostRead, guestWrite)
+}
 
+// TestFDPassingRunOpenFlags passes FDs that have open flags which pipes from
+// pipe(2) do not have.
+func TestFDPassingRunOpenFlags(t *testing.T) {
+	const guestFlags = unix.O_DSYNC | unix.O_NOFOLLOW | unix.O_NOATIME | unix.O_SYNC
+	dir := t.TempDir()
+	guestRead, hostWrite, err := openFIFO(filepath.Join(dir, "host-to-guest"), guestFlags, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guestRead.Close()
+	defer hostWrite.Close()
+	hostRead, guestWrite, err := openFIFO(filepath.Join(dir, "guest-to-host"), 0, guestFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostRead.Close()
+	defer guestWrite.Close()
+	testFDPassingRun(t, guestRead, hostWrite, hostRead, guestWrite)
+}
+
+// openFIFO creates a FIFO at `path` and returns its read end and write end.
+// Both ends are in blocking mode.
+func openFIFO(path string, readFlags, writeFlags int) (*os.File, *os.File, error) {
+	if err := unix.Mkfifo(path, 0600); err != nil {
+		return nil, nil, fmt.Errorf("cannot create FIFO: %w", err)
+	}
+	r, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC|readFlags, 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("cannot open read end of FIFO: %w", err)
+	}
+	read := os.NewFile(uintptr(r), path)
+	w, err := unix.Open(path, unix.O_WRONLY|unix.O_CLOEXEC|writeFlags, 0)
+	if err != nil {
+		read.Close()
+		return nil, nil, fmt.Errorf("cannot open write end of FIFO: %w", err)
+	}
+	write := os.NewFile(uintptr(w), path)
+	if err := unix.SetNonblock(r, false); err != nil {
+		read.Close()
+		write.Close()
+		return nil, nil, fmt.Errorf("cannot make read end of FIFO blocking: %w", err)
+	}
+	return read, write, nil
+}
+
+// testFDPassingRun starts a container with `guestRead` and `guestWrite`
+// passed to it, and checks that the container copies data between them.
+func testFDPassingRun(t *testing.T, guestRead, hostWrite, hostRead, guestWrite *os.File) {
 	// In the guest, read from the host and write the result back to the host.
 	conf := testutil.TestConfig(t)
 	cmd := fmt.Sprintf("cat /proc/self/fd/%d > /proc/self/fd/%d", int(guestRead.Fd()), int(guestWrite.Fd()))
@@ -6774,6 +6886,123 @@ func TestTarRootfsUpperLayerACL(t *testing.T) {
 	}
 }
 
+// TestTarRootfsUpperLayerSparse verifies that sparse regular files in the
+// overlay's tmpfs upper layer are serialized sparsely and restored without
+// materializing holes.
+func TestTarRootfsUpperLayerSparse(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	conf.Overlay2.Set("root:memory")
+
+	spec, _ := sleepSpecConf(t)
+	spec.Root.Readonly = false
+
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	}
+	cont, err := New(conf, args)
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer cont.Destroy()
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+
+	const (
+		sparsePath = "/sparse-test.bin"
+		sparseSize = 64 << 20 // 64 MiB
+	)
+	// Create a 64 MiB sparse file with a small write at 1 MiB.
+	cmd := fmt.Sprintf("dd if=/dev/zero of=%s bs=1 count=0 seek=%d && printf 'SPARSE_OK' | dd of=%s bs=1 seek=1048576 conv=notrunc", sparsePath, sparseSize, sparsePath)
+	if out, err := executeCombinedOutput(conf, cont, nil, "/bin/sh", "-c", cmd); err != nil {
+		t.Fatalf("error creating sparse file: %v, output: %s", err, out)
+	}
+
+	tarFile, err := os.CreateTemp(testutil.TmpDir(), "tarfile-sparse-*.tar")
+	if err != nil {
+		t.Fatalf("error creating temp file: %v", err)
+	}
+	defer os.Remove(tarFile.Name())
+	defer tarFile.Close()
+	if err := cont.TarRootfsUpperLayer(tarFile); err != nil {
+		t.Fatalf("error serializing rootfs upper layer to tar: %v", err)
+	}
+
+	st, err := os.Stat(tarFile.Name())
+	if err != nil {
+		t.Fatalf("error stating tar file: %v", err)
+	}
+	if st.Size() >= 4<<20 {
+		t.Fatalf("sparse tar archive size = %d bytes, want < 4 MiB for 64 MiB sparse file", st.Size())
+	}
+
+	if out, err := exec.Command("tar", "-tvf", tarFile.Name()).CombinedOutput(); err != nil {
+		t.Fatalf("tar -tvf failed: %v, output: %s", err, out)
+	} else if !strings.Contains(string(out), fmt.Sprintf(" %d ", sparseSize)) {
+		t.Errorf("tar -tvf output does not report logical size %d: %s", sparseSize, out)
+	}
+
+	// Restore into a new container and verify size and contents.
+	spec.Annotations[specutils.AnnotationRootfsUpperTar] = tarFile.Name()
+	conf.AllowRootfsTarAnnotation = true
+	_, bundleDir2, cleanup2, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up restored container: %v", err)
+	}
+	defer cleanup2()
+
+	args2 := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir2,
+	}
+	newCont, err := New(conf, args2)
+	if err != nil {
+		t.Fatalf("error creating restored container: %v", err)
+	}
+	defer newCont.Destroy()
+	if err := newCont.Start(conf); err != nil {
+		t.Fatalf("error starting restored container: %v", err)
+	}
+
+	out, err := executeCombinedOutput(conf, newCont, nil, "/bin/sh", "-c",
+		fmt.Sprintf("stat -c %%s %s && dd if=%s bs=1 skip=1048576 count=9 2>/dev/null", sparsePath, sparsePath))
+	if err != nil {
+		t.Fatalf("error verifying restored sparse file: %v, output: %s", err, out)
+	}
+	wantOut := fmt.Sprintf("%d\nSPARSE_OK", sparseSize)
+	if strings.TrimSpace(string(out)) != wantOut {
+		t.Errorf("restored sparse file check = %q, want %q", string(out), wantOut)
+	}
+
+	// Verify that re-archiving the restored container stays sparse (confirming
+	// restore did not materialize the holes).
+	tarFile2, err := os.CreateTemp(testutil.TmpDir(), "tarfile-sparse-2-*.tar")
+	if err != nil {
+		t.Fatalf("error creating temp file: %v", err)
+	}
+	defer os.Remove(tarFile2.Name())
+	defer tarFile2.Close()
+	if err := newCont.TarRootfsUpperLayer(tarFile2); err != nil {
+		t.Fatalf("error re-serializing restored rootfs upper layer: %v", err)
+	}
+	st2, err := os.Stat(tarFile2.Name())
+	if err != nil {
+		t.Fatalf("error stating second tar file: %v", err)
+	}
+	if st2.Size() >= 4<<20 {
+		t.Errorf("re-archived sparse tar size = %d bytes, want < 4 MiB", st2.Size())
+	}
+}
+
 func TestSpecValidationIgnore(t *testing.T) {
 	conf := testutil.TestConfig(t)
 	if err := conf.RestoreSpecValidation.Set("ignore"); err != nil {
@@ -7310,6 +7539,80 @@ func TestBindAtCleanup(t *testing.T) {
 	}
 }
 
+func TestCreateGoferProcessEROFSFiles(t *testing.T) {
+	dir := t.TempDir()
+	image := func(name string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(name), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	c := &Container{Spec: &specs.Spec{
+		Root: &specs.Root{Path: dir},
+		Annotations: map[string]string{
+			sentryapi.RootfsPrefix + "source":  image("root"),
+			sentryapi.RootfsPrefix + "type":    erofs.Name,
+			sentryapi.RootfsPrefix + "overlay": config.MemoryOverlay.String(),
+		},
+		Mounts: []specs.Mount{
+			{Type: erofs.Name, Source: image("a"), Destination: "/a"},
+			{Type: "proc", Destination: "/proc"},
+			{Type: erofs.Name, Source: image("b"), Destination: "/b"},
+		},
+	}}
+	files, _, _, _, err := c.createGoferProcess(testutil.TestConfig(t), nil, &sentryapi.PodMountHints{}, false, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("createGoferProcess() failed: %v", err)
+	}
+	t.Cleanup(func() {
+		for _, f := range files {
+			_ = f.Close()
+		}
+	})
+	var got []string
+	for _, f := range files {
+		data, err := io.ReadAll(f)
+		if err != nil {
+			t.Fatalf("reading %q: %v", f.Name(), err)
+		}
+		got = append(got, string(data))
+	}
+	if want := []string{"root", "a", "b"}; !slices.Equal(got, want) {
+		t.Errorf("createGoferProcess() returned files %q, want %q", got, want)
+	}
+}
+
+func TestInitGoferConfsError(t *testing.T) {
+	var ovl config.Overlay2
+	if err := ovl.Set("all:self"); err != nil {
+		t.Fatalf("Overlay2.Set() failed: %v", err)
+	}
+	missing := filepath.Join(t.TempDir(), "missing")
+	c := &Container{Spec: &specs.Spec{
+		Root: &specs.Root{Path: t.TempDir()},
+		Mounts: []specs.Mount{
+			{Type: "bind", Source: t.TempDir(), Destination: "/a"},
+			{Type: "bind", Source: missing, Destination: "/b"},
+		},
+	}}
+	if err := c.initGoferConfs(ovl, &sentryapi.PodMountHints{}, nil); err == nil {
+		t.Fatalf("initGoferConfs() succeeded with a missing mount source")
+	}
+	if c.GoferMountConfs != nil {
+		t.Errorf("GoferMountConfs = %v after an error, want nil", c.GoferMountConfs)
+	}
+	if err := os.Mkdir(missing, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.initGoferConfs(ovl, &sentryapi.PodMountHints{}, nil); err != nil {
+		t.Fatalf("initGoferConfs() failed: %v", err)
+	}
+	if got, want := len(c.GoferMountConfs), 3; got != want {
+		t.Errorf("got %d gofer mount configs, want %d", got, want)
+	}
+}
+
 func TestInitGoferConfsSuppressDirectFS(t *testing.T) {
 	podSpec := &specs.Spec{
 		Annotations: map[string]string{
@@ -7359,5 +7662,21 @@ func TestInitGoferConfsSuppressDirectFS(t *testing.T) {
 		if got := c.GoferMountConfs[i].SuppressDirectFS; got != w {
 			t.Errorf("GoferMountConfs[%d].SuppressDirectFS = %t, want %t", i, got, w)
 		}
+	}
+}
+
+// TestSubcontainerCgroupIgnored checks that --ignore-cgroups skips the
+// subcontainer cgroup.
+func TestSubcontainerCgroupIgnored(t *testing.T) {
+	spec := testutil.NewSpecWithArgs("true")
+	spec.Annotations = map[string]string{
+		specutils.ContainerdContainerTypeAnnotation: specutils.ContainerdContainerTypeContainer,
+		specutils.ContainerdSandboxIDAnnotation:     "sandbox",
+	}
+	spec.Linux = &specs.Linux{CgroupsPath: "/" + testutil.RandomID("ignored")}
+	c := &Container{ID: "sub"}
+	cg, err := c.setupCgroupForSubcontainer(&config.Config{IgnoreCgroups: true}, spec)
+	if cg != nil || err != nil {
+		t.Errorf("setupCgroupForSubcontainer with --ignore-cgroups: got (%v, %v), want (nil, nil)", cg, err)
 	}
 }

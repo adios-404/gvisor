@@ -121,23 +121,21 @@ type packetMMapDispatcher struct {
 	// e is the endpoint this dispatcher is attached to.
 	e *endpoint
 
-	// ringBuffer is only used when PacketMMap dispatcher is used and points
-	// to the start of the mmapped PACKET_RX_RING buffer.
-	ringBuffer []byte
+	// ringBuffer maps the host socket's PACKET_RX_RING. Restore creates a
+	// new socket and mapping when the new NIC is configured.
+	ringBuffer []byte `state:"nosave"`
 
 	// ringOffset is the current offset into the ring buffer where the next
 	// inbound packet will be placed by the kernel.
 	ringOffset int
-
-	// mgr is the processor goroutine manager.
-	mgr *processorManager
 }
 
-func (d *packetMMapDispatcher) release() {
-	d.mgr.close()
-}
+func (*packetMMapDispatcher) release() {}
 
 func (d *packetMMapDispatcher) close() {
+	if d.ringBuffer != nil && unix.Munmap(d.ringBuffer) == nil {
+		d.ringBuffer = nil
+	}
 	d.StopFD.Close()
 }
 
@@ -185,7 +183,7 @@ func (d *packetMMapDispatcher) readMMappedPackets() (stack.PacketBufferList, boo
 
 // dispatch reads packets from an mmaped ring buffer and dispatches them to the
 // network stack.
-func (d *packetMMapDispatcher) dispatch() (bool, tcpip.Error) {
+func (d *packetMMapDispatcher) dispatch(processors *processorManager) (bool, tcpip.Error) {
 	pkts, stopped, err := d.readMMappedPackets()
 	defer pkts.Reset()
 	if err != nil || stopped {
@@ -196,11 +194,11 @@ func (d *packetMMapDispatcher) dispatch() (bool, tcpip.Error) {
 	d.e.mu.RUnlock()
 	for _, pkt := range pkts.AsSlice() {
 		if d.e.parseInboundHeader(pkt, addr) {
-			d.mgr.queuePacket(pkt, d.e.hdrSize > 0)
+			processors.queuePacket(pkt, d.e.hdrSize > 0)
 		}
 	}
 	if pkts.Len() > 0 {
-		d.mgr.wakeReady()
+		processors.wakeReady()
 	}
 	return true, nil
 }

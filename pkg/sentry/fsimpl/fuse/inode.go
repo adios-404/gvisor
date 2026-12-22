@@ -554,6 +554,20 @@ func (i *inode) CheckPermissions(ctx context.Context, creds *auth.Credentials, a
 	return nil
 }
 
+var _ kernfs.InodeCachedPermissionChecker = (*inode)(nil)
+
+// CheckCachedPermissions implements
+// kernfs.InodeCachedPermissionChecker.CheckCachedPermissions. It makes the
+// same checks as SetStat.
+func (i *inode) CheckCachedPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if !i.allowCredentials(creds) {
+		return linuxerr.EACCES
+	}
+	i.attrMu.Lock()
+	defer i.attrMu.Unlock()
+	return vfs.GenericCheckPermissions(creds, ats, i.filemode(), nil, auth.KUID(i.uid.Load()), auth.KGID(i.gid.Load()))
+}
+
 // Open implements kernfs.Inode.Open.
 func (i *inode) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
 	i.attrMu.Lock()
@@ -740,7 +754,7 @@ func (*inode) IterDirents(ctx context.Context, mnt *vfs.Mount, callback vfs.Iter
 func (i *inode) NewFile(ctx context.Context, name string, opts vfs.OpenOptions) (kernfs.Inode, error) {
 	opts.Flags &= linux.O_ACCMODE | linux.O_CREAT | linux.O_EXCL | linux.O_TRUNC |
 		linux.O_DIRECTORY | linux.O_NOFOLLOW | linux.O_NONBLOCK | linux.O_NOCTTY
-	if !i.fs.conn.noCreate {
+	if !i.fs.conn.noCreate.Load() {
 		in := linux.FUSECreateIn{
 			CreateMeta: linux.FUSECreateMeta{
 				Flags: opts.Flags,
@@ -753,7 +767,7 @@ func (i *inode) NewFile(ctx context.Context, name string, opts vfs.OpenOptions) 
 		if err == nil || !linuxerr.Equals(linuxerr.ENOSYS, err) {
 			return child, err
 		}
-		i.fs.conn.noCreate = true
+		i.fs.conn.noCreate.Store(true)
 	}
 	// The MKNOD reply carries no file handle, so Open() will issue a FUSE_OPEN.
 	in := linux.FUSEMknodIn{

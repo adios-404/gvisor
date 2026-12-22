@@ -18,8 +18,8 @@
 package socket
 
 import (
-	"bytes"
 	"fmt"
+	"net/netip"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -99,14 +99,14 @@ func sockErrCmsgToLinux(sockErr *tcpip.SockError) linux.SockErrCMsg {
 	switch sockErr.NetProto {
 	case header.IPv4ProtocolNumber:
 		errMsg := &linux.SockErrCMsgIPv4{SockExtendedErr: ee}
-		if len(sockErr.Offender.Addr.AsSlice()) > 0 {
+		if sockErr.Offender.Addr.IsValid() {
 			addr, _ := ConvertAddress(linux.AF_INET, sockErr.Offender)
 			errMsg.Offender = *addr.(*linux.SockAddrInet)
 		}
 		return errMsg
 	case header.IPv6ProtocolNumber:
 		errMsg := &linux.SockErrCMsgIPv6{SockExtendedErr: ee}
-		if len(sockErr.Offender.Addr.AsSlice()) > 0 {
+		if sockErr.Offender.Addr.IsValid() {
 			addr, _ := ConvertAddress(linux.AF_INET6, sockErr.Offender)
 			errMsg.Offender = *addr.(*linux.SockAddrInet6)
 		}
@@ -465,9 +465,8 @@ func Htons(v uint16) uint16 {
 // isLinkLocal determines if the given IPv6 address is link-local. This is the
 // case when it has the fe80::/10 prefix. This check is used to determine when
 // the NICID is relevant for a given IPv6 address.
-func isLinkLocal(addr tcpip.Address) bool {
-	addrBytes := addr.AsSlice()
-	return len(addrBytes) >= 2 && addrBytes[0] == 0xfe && addrBytes[1]&0xc0 == 0x80
+func isLinkLocal(addr netip.Addr) bool {
+	return addr.Is6() && !addr.Is4In6() && addr.IsLinkLocalUnicast()
 }
 
 // ConvertAddress converts the given address to a native format.
@@ -483,7 +482,7 @@ func ConvertAddress(family int, addr tcpip.FullAddress) (linux.SockAddr, uint32)
 	case linux.AF_INET6:
 		var out linux.SockAddrInet6
 		addrBytes := addr.Addr.AsSlice()
-		if len(addrBytes) == header.IPv4AddressSize {
+		if addr.Addr.Is4() {
 			// Copy address in v4-mapped format.
 			copy(out.Addr[12:], addrBytes)
 			out.Addr[10] = 0xff
@@ -513,11 +512,12 @@ func ConvertAddress(family int, addr tcpip.FullAddress) (linux.SockAddr, uint32)
 
 // BytesToIPAddress converts an IPv4 or IPv6 address from the user to the
 // netstack representation taking any addresses into account.
-func BytesToIPAddress(addr []byte) tcpip.Address {
-	if bytes.Equal(addr, make([]byte, 4)) || bytes.Equal(addr, make([]byte, 16)) {
-		return tcpip.Address{}
+func BytesToIPAddress(addr []byte) netip.Addr {
+	address, ok := netip.AddrFromSlice(addr)
+	if !ok || address.IsUnspecified() {
+		return netip.Addr{}
 	}
-	return tcpip.AddrFromSlice(addr)
+	return address
 }
 
 // AddressAndFamily reads an sockaddr struct from the given address and

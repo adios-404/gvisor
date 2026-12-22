@@ -20,11 +20,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
+	"net/netip"
 	"os"
 	"os/exec"
-	"runtime"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -49,8 +47,8 @@ func testIPv4Pkt(dst [4]byte, proto tcpip.TransportProtocolNumber, l4 []byte, fr
 		TTL:            64,
 		Protocol:       uint8(proto),
 		FragmentOffset: fragOffset,
-		SrcAddr:        tcpip.AddrFrom4([4]byte{10, 0, 2, 15}),
-		DstAddr:        tcpip.AddrFrom4(dst),
+		SrcAddr:        netip.AddrFrom4([4]byte{10, 0, 2, 15}),
+		DstAddr:        netip.AddrFrom4(dst),
 	})
 	copy(pkt[header.IPv4MinimumSize:], l4)
 	return pkt
@@ -352,8 +350,8 @@ func TestRunPasstModePasstCloses(t *testing.T) {
 }
 
 func TestPasstPacketAllowed(t *testing.T) {
-	hostIP := net.IPv4(192, 0, 2, 7)
-	f, err := egressfilter.New(egressfilter.Options{LocalAddrs: []net.IP{hostIP}})
+	hostIP := netip.MustParseAddr("192.0.2.7")
+	f, err := egressfilter.New(egressfilter.Options{LocalAddrs: []netip.Addr{hostIP}})
 	if err != nil {
 		t.Fatalf("egressfilter.New() failed: %v", err)
 	}
@@ -365,11 +363,11 @@ func TestPasstPacketAllowed(t *testing.T) {
 		PayloadLength:     header.TCPMinimumSize,
 		TransportProtocol: header.TCPProtocolNumber,
 		HopLimit:          64,
-		DstAddr:           tcpip.AddrFrom16([16]byte{0xfe, 0x80, 15: 1}),
+		DstAddr:           netip.AddrFrom16([16]byte{0xfe, 0x80, 15: 1}),
 	})
 	copy(ipv6TCP[header.IPv6MinimumSize:], testTCP(80))
 	ipv6TCPPublic := append([]byte(nil), ipv6TCP...)
-	header.IPv6(ipv6TCPPublic).SetDestinationAddress(tcpip.AddrFrom16([16]byte{0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 15: 0x88}))
+	header.IPv6(ipv6TCPPublic).SetDestinationAddress(netip.AddrFrom16([16]byte{0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 15: 0x88}))
 	// A 60-byte IPv6 packet that claims a 1000-byte payload. The filter must
 	// reject it without reading past the packet.
 	ipv6BadLen := append([]byte(nil), ipv6TCPPublic...)
@@ -447,7 +445,7 @@ func TestRunPasstModeIPv6BadPayloadLength(t *testing.T) {
 		PayloadLength:     0xffff,
 		TransportProtocol: header.TCPProtocolNumber,
 		HopLimit:          64,
-		DstAddr:           tcpip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 15: 1}),
+		DstAddr:           netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 15: 1}),
 	})
 	allowed := testIPv4Packet("allowed")
 	for _, pkt := range [][]byte{bad, allowed} {
@@ -512,20 +510,6 @@ func TestRunPasstModeBadFrameLength(t *testing.T) {
 	}
 }
 
-// waitForStartupGoroutines waits until certain Google-internal test setup goroutines
-// have finished, since their syscalls can conflict with netgofer's seccomp filters.
-//
-// TODO(gvisor.dev/issue/18157): clean this up
-func waitForStartupGoroutines() {
-	buf := make([]byte, 1<<20)
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		n := runtime.Stack(buf, true /* all */)
-		if !strings.Contains(string(buf[:n]), "/toollog.") {
-			return
-		}
-	}
-}
-
 // beforeSeccompChild runs in the child processes of the seccomp tests before
 // they install seccomp filters. A test file for a specific build environment
 // can set it to wait for startup work that makes syscalls that the filters do
@@ -564,7 +548,6 @@ func TestMain(m *testing.M) {
 // return.
 func runSeccompChild(role string) {
 	log.SetLevel(log.Info)
-	waitForStartupGoroutines()
 	beforeSeccompChild()
 	switch role {
 	case seccompChildPasstForward:

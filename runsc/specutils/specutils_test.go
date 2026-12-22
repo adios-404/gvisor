@@ -338,6 +338,24 @@ func TestSpecInvalid(t *testing.T) {
 			error: "joining UTS namespace",
 		},
 		{
+			name: "pinned uts namespace ignored when policy is ignore",
+			spec: specs.Spec{
+				Root: &specs.Root{Path: "/"},
+				Process: &specs.Process{
+					Args: []string{"/bin/true"},
+				},
+				Linux: &specs.Linux{
+					Namespaces: []specs.LinuxNamespace{
+						{Type: specs.UTSNamespace, Path: "/var/run/utsns/pod-123"},
+					},
+				},
+			},
+			conf: config.Config{
+				UTSNamespacePolicy: config.UTSNamespacePolicyIgnore,
+			},
+			error: "",
+		},
+		{
 			name: "subcontainer with sandbox uts namespace",
 			spec: specs.Spec{
 				Root: &specs.Root{Path: "/"},
@@ -1194,6 +1212,32 @@ func TestTPUProxyEnabled(t *testing.T) {
 	}
 }
 
+func TestValidateDevicesTPUVFIO(t *testing.T) {
+	ctrl := specs.LinuxDevice{Path: "/dev/vfio/vfio", Type: "c", Major: 10, Minor: 196}
+	nullDev := specs.LinuxDevice{Path: "/dev/null", Type: "c", Major: 1, Minor: 3}
+	dev0 := specs.LinuxDevice{Path: "/dev/vfio/0", Type: "c", Major: 244, Minor: 0}
+	dev1 := specs.LinuxDevice{Path: "/dev/vfio/1", Type: "c", Major: 244, Minor: 1}
+	dev4 := specs.LinuxDevice{Path: "/dev/vfio/4", Type: "c", Major: 244, Minor: 4}
+
+	if err := validateDevices("Devices", "c0", []specs.LinuxDevice{dev0, ctrl}, []specs.LinuxDevice{dev4, ctrl}); err != nil {
+		t.Errorf("validateDevices(shifted /dev/vfio/0 -> /dev/vfio/4) failed: %v", err)
+	}
+	if err := validateDevices("Devices", "c0", []specs.LinuxDevice{dev0, dev1, ctrl}, []specs.LinuxDevice{dev4, ctrl}); err == nil || !strings.Contains(err.Error(), "length mismatch") {
+		t.Errorf("validateDevices(total length mismatch) = %v, want length mismatch error", err)
+	}
+	if err := validateDevices("Devices", "c0", []specs.LinuxDevice{dev0, dev1, ctrl}, []specs.LinuxDevice{dev4, nullDev, ctrl}); err == nil {
+		t.Error("validateDevices(TPU VFIO count mismatch) succeeded, want error")
+	} else if !strings.Contains(err.Error(), "TPU VFIO device count mismatch") || !strings.Contains(err.Error(), "/dev/vfio/0") {
+		t.Errorf("validateDevices(TPU VFIO count mismatch) = %v, want TPU VFIO count mismatch with unstripped devices", err)
+	}
+	if err := validateDevices("Devices", "c0", []specs.LinuxDevice{dev0, dev0, ctrl}, []specs.LinuxDevice{dev1, dev4, ctrl}); err == nil || !strings.Contains(err.Error(), "duplicate TPU VFIO device") {
+		t.Errorf("validateDevices(duplicate old TPU VFIO device) = %v, want duplicate TPU VFIO device error", err)
+	}
+	if err := validateDevices("Devices", "c0", []specs.LinuxDevice{dev0, dev1, ctrl}, []specs.LinuxDevice{dev4, dev4, ctrl}); err == nil || !strings.Contains(err.Error(), "duplicate TPU VFIO device") {
+		t.Errorf("validateDevices(duplicate new TPU VFIO device) = %v, want duplicate TPU VFIO device error", err)
+	}
+}
+
 // TestCopySpec checks that spec copies hold the given spec, and that the copy
 // is actually sealed (i.e. read-only).
 func TestCopySpec(t *testing.T) {
@@ -1723,6 +1767,48 @@ func TestSafeSetupAndMountDanglingSymlink(t *testing.T) {
 	}
 	if _, err := os.Lstat(missing); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("os.Lstat(%q) err = %v, want %v", missing, err, os.ErrNotExist)
+	}
+}
+
+func TestMountConfs(t *testing.T) {
+	mounts := []specs.Mount{
+		{Type: "proc", Destination: "/proc"},
+		{Type: "bind", Source: "/src/dir", Destination: "/dir"},
+		{Type: "bind", Destination: "/no-source"},
+		{Type: "tmpfs", Destination: "/tmp"},
+		{Type: "none", Source: "/src/rbind", Destination: "/rbind", Options: []string{"rbind"}},
+		{Type: "erofs", Source: "/src/erofs", Destination: "/erofs"},
+	}
+	mountConfs := []GoferMountConf{
+		{Lower: Lisafs, Upper: NoOverlay}, // rootfs
+		{Lower: Lisafs, Upper: NoOverlay, NonDir: true},
+		{Lower: Lisafs, Upper: MemoryOverlay},
+		{Lower: Erofs, Upper: NoOverlay},
+	}
+	confs, err := MountConfs(mounts, mountConfs)
+	if err != nil {
+		t.Fatalf("MountConfs() failed: %v", err)
+	}
+	want := []*GoferMountConf{nil, &mountConfs[1], nil, nil, &mountConfs[2], &mountConfs[3]}
+	if len(confs) != len(want) {
+		t.Fatalf("MountConfs() returned %d configs, want %d", len(confs), len(want))
+	}
+	for i := range want {
+		if confs[i] != want[i] {
+			t.Errorf("MountConfs()[%d] (mount %q) = %p, want %p", i, mounts[i].Destination, confs[i], want[i])
+		}
+	}
+
+	n := len(mountConfs)
+	for _, bad := range [][]GoferMountConf{
+		nil,
+		mountConfs[:1],
+		mountConfs[:n-1],
+		append(mountConfs[:n:n], GoferMountConf{Lower: Lisafs, Upper: NoOverlay}),
+	} {
+		if _, err := MountConfs(mounts, bad); err == nil {
+			t.Errorf("MountConfs() with %d configs succeeded, want an error", len(bad))
+		}
 	}
 }
 

@@ -56,6 +56,7 @@ go_test(
         "container_save_restore_test.go",
         "container_test.go",
         "devices_test.go",
+        "fdparking_test.go",
         "fscheckpoint_cordon_test.go",
         "metric_server_test.go",
         "multi_container_save_restore_test.go",
@@ -108,6 +109,7 @@ go_test(
         "//runsc/cgroup",
         "//runsc/config",
         "//runsc/flag",
+        "//runsc/gvisorbinaries",
         "//runsc/sandbox",
         "//runsc/specutils",
         "//test/metricclient",
@@ -115,6 +117,7 @@ go_test(
         "@com_github_creack_pty//:go_default_library",
         "@com_github_google_go_cmp//cmp:go_default_library",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+        "@com_github_vishvananda_netlink//:go_default_library",
         "@org_golang_google_grpc//:go_default_library",
         "@org_golang_google_protobuf//proto:go_default_library",
         "@org_golang_google_protobuf//types/known/emptypb:go_default_library",
@@ -222,6 +225,12 @@ go_test(
 )
 
 go_test(
+    name = "state_file_test",
+    srcs = ["state_file_test.go"],
+    embed = [":container"],
+)
+
+go_test(
     name = "lifecycle_benchmark_test",
     size = "large",
     srcs = [
@@ -290,6 +299,7 @@ go_test(
         "//runsc/config",
         "//runsc/flag",
         "//runsc/specutils",
+        "//tools/bootprofile/bootoutput",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],
@@ -324,6 +334,7 @@ go_test(
         "//runsc/config",
         "//runsc/flag",
         "//runsc/specutils",
+        "//tools/bootprofile/bootoutput",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],

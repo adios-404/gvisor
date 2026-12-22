@@ -48,9 +48,14 @@ standard "rootful" code paths.
 *   The `create` command is not supported. Using `runsc create` is the common
     case. The `--rootless` flag is mainly only suitable for `runsc do`.
 *   Save/restore functionality is not supported.
-*   gVisor's Netstack is not supported, meaning you have to use the host network
-    for external connectivity.
-*   Configuration errors related to cgroups are ignored.
+*   Sandbox networking (Netstack) requires `passt` (`/usr/bin/passt` or
+    `--passt-binary`); see [Sandbox networking with passt](#passt). Without a
+    supported `/usr/bin/passt`, bare `runsc --rootless do` warns and switches to
+    `--network=host`; explicit `--network=sandbox`, sandbox-only network flags,
+    and other commands fail unless you pass `--network=host` or
+    `--network=none`.
+*   To run without a writable cgroup, set `--ignore-cgroups`. For delegated
+    cgroups, see [Host device restrictions](#host-device-restrictions).
 
 ### Method 2: Caller-Configured Userns (Docker / Podman)
 
@@ -78,7 +83,44 @@ non-root user and explicitly specify the user namespace mappings within the OCI
 *   `runsc` has specific rootless code paths to handle this configuration.
 *   Like `rootlesskit`, `runsc` will attempt to invoke `SETUID` binaries like
     `newuidmap(1)` to set up the multi-user namespace mappings.
-*   This method currently lacks support for network namespacing.
+*   Sandbox networking (Netstack) requires `passt` (`/usr/bin/passt` or
+    `--passt-binary`); see [Sandbox networking with passt](#passt). Without
+    `passt`, use `--network=host` or `--network=none`.
+
+## Sandbox networking with passt {#passt}
+
+*   The sandbox gets outbound IPv4 access only: no inbound ports and no IPv6.
+    `config.json` must not set a network namespace path.
+*   The sandbox can reach what your user can reach, except host addresses,
+    loopback, link-local, multicast, and broadcast addresses. netgofer, not
+    passt, blocks these. It does not block host addresses added after the
+    sandbox starts, or addresses that exist only as local routes (for example,
+    forwarded load balancer IPs on GCE).
+*   passt gives the sandbox no DNS server. The container `/etc/resolv.conf` must
+    name a DNS server that the sandbox can reach, not a host loopback address
+    such as `127.0.0.53`. For `runsc --rootless do`, runsc mounts a filtered
+    copy of the host `/etc/resolv.conf`. If no reachable IPv4 nameserver
+    remains, runsc uses the systemd-resolved upstream servers in
+    `/run/systemd/resolve/resolv.conf`, or else `8.8.8.8`. A root from `--root`
+    or `--erofs` keeps its own `/etc/resolv.conf`.
+*   runsc requires passt `2024_07_26` or newer (the Ubuntu 24.04 package is
+    older), because older releases accept UDP datagrams from other hosts on
+    an active sandbox source port.
+*   passt handles network traffic from the sandbox and opens host sockets as
+    your user, so keep it up to date.
+
+## Host device restrictions
+
+On cgroup v2, a rootless runtime may have permission to set memory and CPU
+limits but lack permission to install a device filter. By default, `runsc`
+refuses to start if it cannot install the filter. With
+`--device-cgroup=best-effort`, the sandbox can keep its resource limits and
+start without the filter. This weakens isolation because the sandbox and gofer
+may be able to access more host devices. Running rootful with the filter
+enforced provides stronger device isolation.
+
+For containerd, set `device-cgroup = "best-effort"` under `[runsc_config]` in
+the [runsc shim configuration](/docs/user_guide/containerd/configuration/).
 
 ## Advanced: Running in Strict, Unprivileged Environments (No `setuid`)
 

@@ -19,6 +19,7 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
+	"net/netip"
 	"slices"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -90,12 +91,14 @@ func makeInterfaceInfo(ni *stack.NICInfo) inet.Interface {
 	}
 }
 
-func (s *Stack) sendChangeEvent(ctx context.Context, id tcpip.NICID) {
+// sendChangeEvent announces a change to interface id. flagChanges holds the
+// interface flags that the change modified, like Linux's ifi_change.
+func (s *Stack) sendChangeEvent(ctx context.Context, id tcpip.NICID, flagChanges uint32) {
 	if s.eventSubscriber == nil {
 		return
 	}
 	if nicInfo, ok := s.Stack.SingleNICInfo(id); ok {
-		s.eventSubscriber.OnInterfaceChangeEvent(ctx, int32(id), makeInterfaceInfo(nicInfo))
+		s.eventSubscriber.OnInterfaceChangeEvent(ctx, int32(id), makeInterfaceInfo(nicInfo), flagChanges)
 	}
 }
 
@@ -338,9 +341,18 @@ func (s *Stack) unlockSrcAndDst(ctx context.Context, ns *inet.Namespace) {
 // flags and change are the ifi_flags and ifi_change fields of the request; see
 // combineLinkFlags. Like Linux's do_setlink, setLinkLocked changes the
 // interface flags only if one of them is nonzero.
+//
+// Like Linux's do_setlink, setLinkLocked does not roll back the changes that
+// it made before an error, and it announces them even if a later step fails.
 func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map[uint16]nlmsg.BytesView, flags, change uint32, dstNs *inet.Namespace) *syserr.Error {
 	src := s
 	changed := false
+	var flagChanges uint32
+	defer func() {
+		if changed {
+			src.sendChangeEvent(ctx, id, flagChanges)
+		}
+	}()
 	nicInfo, ok := src.Stack.SingleNICInfo(id)
 	if !ok {
 		return syserr.ErrUnknownNICID
@@ -370,6 +382,7 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 
 		src.sendDeleteEvent(ctx, oldID, nicInfo) // inform about exit from old ns
 		changed = true                           // inform about entry into new ns
+		src = dst
 
 		nicInfo, ok = dst.Stack.SingleNICInfo(id)
 		if !ok {
@@ -377,7 +390,6 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 			ctx.Warningf("Newly rehomed NIC %d not found in new stack %p", id, dst.Stack)
 			return syserr.ErrUnknownNICID
 		}
-		src = dst
 
 		// TODO (b/465141970): Once we support IFLA_LINK_NETNSID, we need to call sendChangeEvent on
 		// the peer interface if this interface is part of a veth pair.
@@ -386,8 +398,8 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 	for t, v := range linkAttrs {
 		switch t {
 		case linux.IFLA_MASTER:
-			// Enslavement is applied after the up/down change below, to match
-			// Linux's do_setlink, which calls do_set_master after
+			// Enslavement is applied after the interface flag changes below, to
+			// match Linux's do_setlink, which calls do_set_master after
 			// dev_change_flags.
 		case linux.IFLA_ADDRESS:
 			if len(v) != tcpip.LinkAddressSize {
@@ -426,19 +438,18 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 		}
 	}
 
-	// Apply the administrative up/down change after the attribute changes
-	// above. Skip it, like the attribute changes do, when the interface is
-	// already in the requested state: Linux performs no work and sends no
-	// notification for a no-op flag change.
-	if up := want&linux.IFF_UP != 0; setFlags && up != nicInfo.Flags.Up {
-		if err := src.setUpLocked(ctx, id, up); err != nil {
+	// Apply the interface flag changes after the attribute changes above.
+	if setFlags {
+		var err *syserr.Error
+		flagChanges, err = src.setLinkFlagsLocked(ctx, id, nicInfo.Flags, want)
+		changed = changed || flagChanges != 0
+		if err != nil {
 			return err
 		}
-		changed = true
 	}
 
-	// Apply enslavement (IFLA_MASTER) after the up/down change, matching
-	// Linux's do_setlink ordering.
+	// Apply enslavement (IFLA_MASTER) after the interface flag changes,
+	// matching Linux's do_setlink ordering.
 	if v, ok := linkAttrs[linux.IFLA_MASTER]; ok {
 		master, ok := v.Uint32()
 		if !ok {
@@ -453,18 +464,14 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 			}
 		}
 	}
-
-	if changed {
-		src.sendChangeEvent(ctx, id)
-	}
 	return nil
 }
 
 // unmodeledLinkFlags are the interface flags that userspace can change on
 // Linux (__dev_change_flags) but that netstack does not model. Of the flags
-// that userspace can change, netstack only models IFF_UP.
+// that userspace can change, netstack only models IFF_UP and IFF_MULTICAST.
 const unmodeledLinkFlags = linux.IFF_DEBUG | linux.IFF_NOTRAILERS | linux.IFF_NOARP |
-	linux.IFF_DYNAMIC | linux.IFF_MULTICAST | linux.IFF_PORTSEL | linux.IFF_AUTOMEDIA |
+	linux.IFF_DYNAMIC | linux.IFF_PORTSEL | linux.IFF_AUTOMEDIA |
 	linux.IFF_PROMISC | linux.IFF_ALLMULTI
 
 // combineLinkFlags returns the complete set of interface flags that a request
@@ -505,13 +512,36 @@ func (s *Stack) SetInterfaceFlags(ctx context.Context, id tcpip.NICID, flags uin
 		ctx.Debugf("Unsupported interface flag change: flags %#x", flags)
 		return err
 	}
-	if up := want&linux.IFF_UP != 0; up != nicInfo.Flags.Up {
-		if err := s.setUpLocked(ctx, id, up); err != nil {
-			return err
-		}
-		s.sendChangeEvent(ctx, id)
+	flagChanges, err := s.setLinkFlagsLocked(ctx, id, nicInfo.Flags, want)
+	if flagChanges != 0 {
+		s.sendChangeEvent(ctx, id, flagChanges)
 	}
-	return nil
+	return err
+}
+
+// setLinkFlagsLocked applies the modeled flags in want, a result of
+// combineLinkFlags, to interface id, whose current state is cur. It returns
+// the flags that it changed. A flag that is already in the requested state is
+// skipped: Linux performs no work and sends no notification for a no-op flag
+// change. On error, the flag changes made before the error stay applied and
+// are included in the returned bitmask so callers can announce them.
+//
+// precondition: s.linkMu is held.
+func (s *Stack) setLinkFlagsLocked(ctx context.Context, id tcpip.NICID, cur stack.NICStateFlags, want uint32) (uint32, *syserr.Error) {
+	var changes uint32
+	if multicast := want&linux.IFF_MULTICAST != 0; multicast != cur.Multicast {
+		if err := s.Stack.SetNICMulticast(id, multicast); err != nil {
+			return changes, syserr.TranslateNetstackError(err)
+		}
+		changes |= linux.IFF_MULTICAST
+	}
+	if up := want&linux.IFF_UP != 0; up != cur.Up {
+		if err := s.setUpLocked(ctx, id, up); err != nil {
+			return changes, err
+		}
+		changes |= linux.IFF_UP
+	}
+	return changes, nil
 }
 
 // setUpLocked brings interface id administratively up or down, like Linux's
@@ -564,18 +594,12 @@ func (s *Stack) addrconfInitAutoAddrs(ctx context.Context, id tcpip.NICID) *syse
 // initial network namespace.
 var loopbackAddrs = []tcpip.ProtocolAddress{
 	{
-		Protocol: ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   header.IPv4Loopback,
-			PrefixLen: 8,
-		},
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: netip.PrefixFrom(header.IPv4Loopback, 8),
 	},
 	{
-		Protocol: ipv6.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   header.IPv6Loopback,
-			PrefixLen: header.IPv6AddressSize * 8,
-		},
+		Protocol:          ipv6.ProtocolNumber,
+		AddressWithPrefix: netip.PrefixFrom(header.IPv6Loopback, header.IPv6AddressSize*8),
 	},
 }
 
@@ -608,11 +632,8 @@ func (s *Stack) addLinkLocalAddr(ctx context.Context, id tcpip.NICID, linkAddr t
 		return nil
 	}
 	pa := tcpip.ProtocolAddress{
-		Protocol: ipv6.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   header.LinkLocalAddr(linkAddr),
-			PrefixLen: header.IPv6LinkLocalPrefix.PrefixLen,
-		},
+		Protocol:          ipv6.ProtocolNumber,
+		AddressWithPrefix: netip.PrefixFrom(header.LinkLocalAddr(linkAddr), header.IPv6LinkLocalPrefix.Bits()),
 	}
 	if err := s.addInterfaceAddr(ctx, id, pa); err != nil && err != syserr.ErrDuplicateAddress {
 		return err
@@ -634,7 +655,7 @@ func (s *Stack) removeIPv6Addrs(ctx context.Context, id tcpip.NICID, addrs []sta
 
 	var removed []tcpip.Route
 	s.Stack.RemoveRoutes(func(rt tcpip.Route) bool {
-		if rt.NIC != id || rt.Destination.ID().BitLen() != header.IPv6AddressSize*8 {
+		if rt.NIC != id || !rt.Destination.Addr().Is6() {
 			return false
 		}
 		removed = append(removed, rt)
@@ -666,10 +687,10 @@ func shouldRemoveIPv6AddrOnDown(addr stack.ProtocolAddressInfo, keepAddrOnDown b
 	if !keepAddrOnDown {
 		return true
 	}
-	return !addr.Permanent || ipv6AddrIsLocal(addr.AddressWithPrefix.Address)
+	return !addr.Permanent || ipv6AddrIsLocal(addr.AddressWithPrefix.Addr())
 }
 
-func ipv6AddrIsLocal(addr tcpip.Address) bool {
+func ipv6AddrIsLocal(addr netip.Addr) bool {
 	return header.IsV6LinkLocalUnicastAddress(addr) || header.IsV6LoopbackAddress(addr)
 }
 
@@ -893,10 +914,10 @@ func (s *Stack) InterfaceAddrs() map[int32][]inet.InterfaceAddr {
 				continue
 			}
 
-			addrCopy := a.AddressWithPrefix.Address
+			addrCopy := a.AddressWithPrefix.Addr()
 			addrs = append(addrs, inet.InterfaceAddr{
 				Family:    family,
-				PrefixLen: uint8(a.AddressWithPrefix.PrefixLen),
+				PrefixLen: uint8(a.AddressWithPrefix.Bits()),
 				Addr:      addrCopy.AsSlice(),
 				// TODO(b/68878065): Other fields.
 			})
@@ -909,41 +930,27 @@ func (s *Stack) InterfaceAddrs() map[int32][]inet.InterfaceAddr {
 // convertAddr converts an InterfaceAddr to a ProtocolAddress.
 func convertAddr(addr inet.InterfaceAddr) (tcpip.ProtocolAddress, error) {
 	var (
-		protocol        tcpip.NetworkProtocolNumber
-		address         tcpip.Address
-		protocolAddress tcpip.ProtocolAddress
+		protocol tcpip.NetworkProtocolNumber
+		bits     int
 	)
 	switch addr.Family {
 	case linux.AF_INET:
-		if len(addr.Addr) != header.IPv4AddressSize {
-			return protocolAddress, linuxerr.EINVAL
-		}
-		if addr.PrefixLen > header.IPv4AddressSize*8 {
-			return protocolAddress, linuxerr.EINVAL
-		}
 		protocol = ipv4.ProtocolNumber
-		address = tcpip.AddrFrom4Slice(addr.Addr)
+		bits = header.IPv4AddressSize * 8
 	case linux.AF_INET6:
-		if len(addr.Addr) != header.IPv6AddressSize {
-			return protocolAddress, linuxerr.EINVAL
-		}
-		if addr.PrefixLen > header.IPv6AddressSize*8 {
-			return protocolAddress, linuxerr.EINVAL
-		}
 		protocol = ipv6.ProtocolNumber
-		address = tcpip.AddrFrom16Slice(addr.Addr)
+		bits = header.IPv6AddressSize * 8
 	default:
-		return protocolAddress, linuxerr.ENOTSUP
+		return tcpip.ProtocolAddress{}, linuxerr.ENOTSUP
 	}
-
-	protocolAddress = tcpip.ProtocolAddress{
-		Protocol: protocol,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   address,
-			PrefixLen: int(addr.PrefixLen),
-		},
+	address, ok := netip.AddrFromSlice(addr.Addr)
+	if !ok || address.BitLen() != bits || int(addr.PrefixLen) > bits {
+		return tcpip.ProtocolAddress{}, linuxerr.EINVAL
 	}
-	return protocolAddress, nil
+	return tcpip.ProtocolAddress{
+		Protocol:          protocol,
+		AddressWithPrefix: netip.PrefixFrom(address, int(addr.PrefixLen)),
+	}, nil
 }
 
 // makeInterfaceAddr converts an IPv4 or IPv6 ProtocolAddress to an
@@ -953,10 +960,10 @@ func makeInterfaceAddr(protocolAddress tcpip.ProtocolAddress) inet.InterfaceAddr
 	if protocolAddress.Protocol == ipv6.ProtocolNumber {
 		family = linux.AF_INET6
 	}
-	addr := protocolAddress.AddressWithPrefix.Address
+	addr := protocolAddress.AddressWithPrefix.Addr()
 	return inet.InterfaceAddr{
 		Family:    family,
-		PrefixLen: uint8(protocolAddress.AddressWithPrefix.PrefixLen),
+		PrefixLen: uint8(protocolAddress.AddressWithPrefix.Bits()),
 		Addr:      addr.AsSlice(),
 	}
 }
@@ -987,10 +994,10 @@ func (s *Stack) addInterfaceAddr(ctx context.Context, nicID tcpip.NICID, protoco
 
 // addConnectedRoute adds the connected route for addr's subnet on nicID, like
 // Linux's addrconf_prefix_route, unless it already exists.
-func (s *Stack) addConnectedRoute(ctx context.Context, nicID tcpip.NICID, addr tcpip.AddressWithPrefix) {
+func (s *Stack) addConnectedRoute(ctx context.Context, nicID tcpip.NICID, addr netip.Prefix) {
 	localRoute := tcpip.Route{
-		Destination: addr.Subnet(),
-		Gateway:     tcpip.Address{}, // No gateway for local network.
+		Destination: addr.Masked(),
+		Gateway:     netip.Addr{}, // No gateway for local network.
 		NIC:         nicID,
 	}
 
@@ -999,7 +1006,7 @@ func (s *Stack) addConnectedRoute(ctx context.Context, nicID tcpip.NICID, addr t
 		if rt.Equal(localRoute) {
 			return
 		}
-		if rt.Destination.Equal(localRoute.Destination) {
+		if rt.Destination == localRoute.Destination {
 			sameDst = true
 		}
 	}
@@ -1011,7 +1018,7 @@ func (s *Stack) addConnectedRoute(ctx context.Context, nicID tcpip.NICID, addr t
 	// addrconf_prefix_route() requests no flags.
 	s.Stack.AddRoute(localRoute)
 	var reqFlags uint16
-	if addr.Address.Len() == header.IPv4AddressSize {
+	if addr.Addr().Is4() {
 		reqFlags = linux.NLM_F_APPEND
 	}
 	s.sendRouteEvent(inet.WithNetlinkOrigin(ctx, inet.NetlinkOrigin{}), localRoute, true /* added */, newRouteFlags(localRoute, sameDst, reqFlags))
@@ -1033,15 +1040,15 @@ func (s *Stack) RemoveInterfaceAddr(ctx context.Context, idx int32, addr inet.In
 // connected route for its subnet.
 func (s *Stack) removeInterfaceAddr(ctx context.Context, nicID tcpip.NICID, protocolAddress tcpip.ProtocolAddress) *syserr.Error {
 	// Remove addresses matching the address and prefix.
-	if err := s.Stack.RemoveAddress(nicID, protocolAddress.AddressWithPrefix.Address); err != nil {
+	if err := s.Stack.RemoveAddress(nicID, protocolAddress.AddressWithPrefix.Addr()); err != nil {
 		return syserr.TranslateNetstackError(err)
 	}
 	s.sendAddressEvent(ctx, nicID, makeInterfaceAddr(protocolAddress), false /* added */)
 
 	// Remove the corresponding local network route if it exists.
 	localRoute := tcpip.Route{
-		Destination: protocolAddress.AddressWithPrefix.Subnet(),
-		Gateway:     tcpip.Address{}, // No gateway for local network.
+		Destination: protocolAddress.AddressWithPrefix.Masked(),
+		Gateway:     netip.Addr{}, // No gateway for local network.
 		NIC:         nicID,
 	}
 	var removed []tcpip.Route
@@ -1293,10 +1300,33 @@ func (s *Stack) RouteTable() []inet.Route {
 	return routeTable
 }
 
+// MulticastGroups implements inet.Stack.MulticastGroups.
+func (s *Stack) MulticastGroups(family int) map[int32][]inet.MulticastGroup {
+	var protocol tcpip.NetworkProtocolNumber
+	switch family {
+	case linux.AF_INET:
+		protocol = ipv4.ProtocolNumber
+	case linux.AF_INET6:
+		protocol = ipv6.ProtocolNumber
+	default:
+		return nil
+	}
+	groups := make(map[int32][]inet.MulticastGroup)
+	for nicID, joined := range s.Stack.JoinedGroups(protocol) {
+		for addr, users := range joined {
+			groups[int32(nicID)] = append(groups[int32(nicID)], inet.MulticastGroup{
+				Addr:  slices.Clone(addr.AsSlice()),
+				Users: users,
+			})
+		}
+	}
+	return groups
+}
+
 // makeInetRoute converts a netstack route to the form reported by RTM_GETROUTE.
 func makeInetRoute(rt tcpip.Route) (inet.Route, bool) {
 	var family uint8
-	switch rt.Destination.ID().BitLen() {
+	switch rt.Destination.Addr().BitLen() {
 	case header.IPv4AddressSizeBits:
 		family = linux.AF_INET
 	case header.IPv6AddressSizeBits:
@@ -1306,10 +1336,10 @@ func makeInetRoute(rt tcpip.Route) (inet.Route, bool) {
 		return inet.Route{}, false
 	}
 
-	dstAddr := rt.Destination.ID()
+	dstAddr := rt.Destination.Addr()
 	return inet.Route{
 		Family: family,
-		DstLen: uint8(rt.Destination.Prefix()), // The CIDR prefix for the destination.
+		DstLen: uint8(rt.Destination.Bits()), // The CIDR prefix for the destination.
 
 		// Always return unspecified protocol since we have no notion of
 		// protocol for routes.
@@ -1367,17 +1397,8 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 		return tcpip.Route{}, syserr.ErrInvalidArgument
 	}
 
-	route := inet.Route{
-		Family:   rtMsg.Family,
-		DstLen:   rtMsg.DstLen,
-		SrcLen:   rtMsg.SrcLen,
-		TOS:      rtMsg.TOS,
-		Table:    rtMsg.Table,
-		Protocol: rtMsg.Protocol,
-		Scope:    rtMsg.Scope,
-		Type:     rtMsg.Type,
-		Flags:    rtMsg.Flags,
-	}
+	var dst, src, gateway []byte
+	var nic int32
 
 	for !attrs.Empty() {
 		ahdr, value, rest, ok := attrs.ParseFirst()
@@ -1391,12 +1412,12 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 			if len(value) < 1 {
 				return tcpip.Route{}, syserr.ErrInvalidArgument
 			}
-			route.DstAddr = value
+			dst = value
 		case linux.RTA_SRC:
 			if len(value) < 1 {
 				return tcpip.Route{}, syserr.ErrInvalidArgument
 			}
-			route.SrcAddr = value
+			src = value
 		case linux.RTA_OIF:
 			oif := nlmsg.BytesView(value)
 			outputInterface, ok := oif.Int32()
@@ -1406,36 +1427,37 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 			if _, exist := s.Interfaces()[outputInterface]; !exist {
 				return tcpip.Route{}, syserr.ErrNoDevice
 			}
-			route.OutputInterface = outputInterface
+			nic = outputInterface
 		case linux.RTA_GATEWAY:
 			if len(value) < 1 {
 				return tcpip.Route{}, syserr.ErrInvalidArgument
 			}
-			route.GatewayAddr = value
+			gateway = value
 		case linux.RTA_PRIORITY:
 		default:
 			log.Warningf("Unknown attribute: %v", ahdr.Type)
 			return tcpip.Route{}, syserr.ErrNotSupported
 		}
 	}
-	var zero []byte
-	switch route.Family {
+	// When no destination address is provided, the new route might be the default route.
+	var dest netip.Prefix
+	switch rtMsg.Family {
 	case linux.AF_INET:
-		zero = tcpip.IPv4Zero
+		dest = header.IPv4EmptySubnet
 	case linux.AF_INET6:
-		zero = tcpip.IPv6Zero
+		dest = header.IPv6EmptySubnet
 	default:
 		return tcpip.Route{}, syserr.ErrNotSupported
 	}
 	if msg.Header().Type == linux.RTM_NEWROUTE {
-		switch route.Type {
+		switch rtMsg.Type {
 		case linux.RTN_UNICAST:
 		case linux.RTN_UNSPEC:
-			if route.Family == linux.AF_INET {
+			if rtMsg.Family == linux.AF_INET {
 				return tcpip.Route{}, syserr.ErrInvalidArgument
 			}
 		case linux.RTN_BLACKHOLE, linux.RTN_UNREACHABLE, linux.RTN_PROHIBIT, linux.RTN_THROW, linux.RTN_NAT, linux.RTN_XRESOLVE:
-			if route.Family == linux.AF_INET && (route.GatewayAddr != nil || route.OutputInterface != 0) {
+			if rtMsg.Family == linux.AF_INET && (gateway != nil || nic != 0) {
 				return tcpip.Route{}, syserr.ErrInvalidArgument
 			}
 			return tcpip.Route{}, syserr.ErrNotSupported
@@ -1445,40 +1467,37 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 			return tcpip.Route{}, syserr.ErrInvalidArgument
 		}
 	}
-	if route.GatewayAddr != nil {
-		if len(route.GatewayAddr) < len(zero) {
+	addressSize := dest.Addr().BitLen() / 8
+	if gateway != nil {
+		if len(gateway) < addressSize {
 			return tcpip.Route{}, syserr.ErrRange
 		}
-		route.GatewayAddr = route.GatewayAddr[:len(zero)]
-	} else if route.DstAddr == nil && route.OutputInterface == 0 && msg.Header().Type == linux.RTM_NEWROUTE {
+		gateway = gateway[:addressSize]
+	} else if dst == nil && nic == 0 && msg.Header().Type == linux.RTM_NEWROUTE {
 		return tcpip.Route{}, syserr.ErrNoDevice
 	}
-	var dest tcpip.Subnet
-	// When no destination address is provided, the new route might be the default route.
-	if route.DstAddr == nil {
-		subnet, err := tcpip.NewSubnet(tcpip.AddrFromSlice(zero), tcpip.MaskFromBytes(zero))
-		if err != nil {
+	if dst != nil {
+		var padded [16]byte
+		if copy(padded[:addressSize], dst)*8 < int(rtMsg.DstLen) {
 			return tcpip.Route{}, syserr.ErrInvalidArgument
 		}
-		dest = subnet
-	} else {
-		dst := make([]byte, len(zero))
-		if copy(dst, route.DstAddr)*8 < int(route.DstLen) {
+		addr, ok := netip.AddrFromSlice(padded[:addressSize])
+		if !ok {
 			return tcpip.Route{}, syserr.ErrInvalidArgument
 		}
-		dest = tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFromSlice(dst),
-			PrefixLen: int(route.DstLen)}.Subnet()
+		dest = netip.PrefixFrom(addr, int(rtMsg.DstLen)).Masked()
 	}
 
 	localRoute := tcpip.Route{
 		Destination: dest,
-		Gateway:     tcpip.AddrFromSlice(route.GatewayAddr),
-		NIC:         tcpip.NICID(route.OutputInterface),
+		NIC:         tcpip.NICID(nic),
+	}
+	if addr, ok := netip.AddrFromSlice(gateway); ok {
+		localRoute.Gateway = addr
 	}
 
-	if len(route.SrcAddr) != 0 {
-		localRoute.SourceHint = tcpip.AddrFromSlice(route.SrcAddr)
+	if addr, ok := netip.AddrFromSlice(src); ok {
+		localRoute.SourceHint = addr
 	}
 
 	return localRoute, nil
@@ -1499,13 +1518,13 @@ func (s *Stack) RemoveRoute(ctx context.Context, msg *nlmsg.Message) *syserr.Err
 		}
 		// Both gateway and NIC are compared with existing routes
 		// only when they are present in the netlink message.
-		if localRoute.Gateway.Len() > 0 && !localRoute.Gateway.Equal(rt.Gateway) {
+		if localRoute.Gateway.IsValid() && localRoute.Gateway != rt.Gateway {
 			return false
 		}
 		if localRoute.NIC > 0 && localRoute.NIC != rt.NIC {
 			return false
 		}
-		found = rt.Destination.Equal(localRoute.Destination)
+		found = rt.Destination == localRoute.Destination
 		if found {
 			removedRoute = rt
 		}
@@ -1529,7 +1548,7 @@ func (s *Stack) NewRoute(ctx context.Context, msg *nlmsg.Message) *syserr.Error 
 	found := false
 	sameDst := false
 	for _, rt := range s.Stack.GetRouteTable() {
-		if rt.Destination.Equal(localRoute.Destination) {
+		if rt.Destination == localRoute.Destination {
 			sameDst = true
 		}
 		if localRoute.Equal(rt) {
@@ -1570,7 +1589,7 @@ func newRouteFlags(rt tcpip.Route, sameDst bool, reqFlags uint16) uint16 {
 	if !sameDst {
 		flags |= linux.NLM_F_EXCL
 	}
-	v4 := rt.Destination.ID().Len() == header.IPv4AddressSize
+	v4 := rt.Destination.Addr().Is4()
 	if reqFlags&linux.NLM_F_APPEND != 0 && (sameDst || !v4) {
 		flags |= linux.NLM_F_APPEND
 	}
@@ -1583,11 +1602,11 @@ func (s *Stack) checkGateway(msg *nlmsg.Message, route *tcpip.Route) *syserr.Err
 		return syserr.ErrInvalidArgument
 	}
 	gw := route.Gateway
-	if gw.Unspecified() || header.IsV6LinkLocalUnicastAddress(gw) || rtMsg.Flags&linux.RTNH_F_ONLINK != 0 {
+	if !gw.IsValid() || gw.IsUnspecified() || header.IsV6LinkLocalUnicastAddress(gw) || rtMsg.Flags&linux.RTNH_F_ONLINK != 0 {
 		return nil
 	}
 	for _, rt := range s.Stack.GetRouteTable() {
-		if rt.Gateway.Unspecified() && (route.NIC == 0 || rt.NIC == route.NIC) && rt.Destination.Contains(gw) {
+		if (!rt.Gateway.IsValid() || rt.Gateway.IsUnspecified()) && (route.NIC == 0 || rt.NIC == route.NIC) && rt.Destination.Contains(gw) {
 			route.NIC = rt.NIC
 			return nil
 		}
@@ -1598,7 +1617,7 @@ func (s *Stack) checkGateway(msg *nlmsg.Message, route *tcpip.Route) *syserr.Err
 			continue
 		}
 		for _, a := range nics[id].ProtocolAddresses {
-			if subnet := a.AddressWithPrefix.Subnet(); subnet.Contains(gw) {
+			if subnet := a.AddressWithPrefix.Masked(); subnet.Contains(gw) {
 				route.NIC = id
 				return nil
 			}
@@ -1656,6 +1675,11 @@ func (s *Stack) CleanupEndpoints() []stack.TransportEndpoint {
 // RestoreCleanupEndpoints implements inet.Stack.RestoreCleanupEndpoints.
 func (s *Stack) RestoreCleanupEndpoints(es []stack.TransportEndpoint) {
 	s.Stack.RestoreCleanupEndpoints(es)
+}
+
+// Forwarding implements inet.Stack.Forwarding.
+func (s *Stack) Forwarding(protocol tcpip.NetworkProtocolNumber) bool {
+	return s.Stack.ForwardingDefault(protocol)
 }
 
 // SetForwarding implements inet.Stack.SetForwarding.

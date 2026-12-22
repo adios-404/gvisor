@@ -17,7 +17,7 @@ package boot
 import (
 	"fmt"
 	"io"
-	"net"
+	"net/netip"
 	"os"
 	"syscall"
 
@@ -53,13 +53,15 @@ type Network struct {
 }
 
 func toTcpipRoute(r *sentryapi.Route, id tcpip.NICID) (tcpip.Route, error) {
-	subnet, err := tcpip.NewSubnet(ipToAddress(r.Destination.IP), ipMaskToAddressMask(r.Destination.Mask))
-	if err != nil {
-		return tcpip.Route{}, err
+	if !r.Destination.IsValid() {
+		return tcpip.Route{}, fmt.Errorf("invalid route destination %s", r.Destination)
+	}
+	if r.Destination != r.Destination.Masked() {
+		return tcpip.Route{}, fmt.Errorf("route destination %s has host bits set", r.Destination)
 	}
 	return tcpip.Route{
-		Destination: subnet,
-		Gateway:     ipToAddress(r.Gateway),
+		Destination: r.Destination,
+		Gateway:     r.Gateway,
 		NIC:         id,
 		MTU:         r.MTU,
 	}, nil
@@ -183,20 +185,13 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 				fdOffset++
 			}
 			mac := tcpip.LinkAddress(link.LinkAddress)
-			linkDispatchMode := dispatchMode
-			if link.IsProxy {
-				// Use Readv for a SOCK_SEQPACKET UDS proxy link so a peer EOF (0-byte
-				// read) stops the dispatcher cleanly instead of busy-spinning in
-				// RecvMMsg.
-				linkDispatchMode = fdbased.Readv
-			}
 
 			linkEP, err := fdbased.New(&fdbased.Options{
 				FDs:                  FDs,
 				MTU:                  uint32(link.MTU),
 				EthernetHeader:       mac != "" && !link.IsProxy,
 				Address:              mac,
-				PacketDispatchMode:   linkDispatchMode,
+				PacketDispatchMode:   dispatchMode,
 				GSOMaxSize:           link.GSOMaxSize,
 				GVisorGSOEnabled:     link.GVisorGSOEnabled,
 				TXChecksumOffload:    link.TXChecksumOffload,
@@ -264,8 +259,7 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 
 			if !link.IsProxy {
 				for _, neigh := range link.Neighbors {
-					proto, tcpipAddr := ipToAddressAndProto(neigh.IP)
-					n.Stack.AddStaticNeighbor(nicID, proto, tcpipAddr, tcpip.LinkAddress(neigh.HardwareAddr))
+					n.Stack.AddStaticNeighbor(nicID, networkProtocol(neigh.IP), neigh.IP, tcpip.LinkAddress(neigh.HardwareAddr))
 				}
 			}
 		}
@@ -365,8 +359,7 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 		}
 
 		for _, neigh := range link.Neighbors {
-			proto, tcpipAddr := ipToAddressAndProto(neigh.IP)
-			n.Stack.AddStaticNeighbor(nicID, proto, tcpipAddr, tcpip.LinkAddress(neigh.HardwareAddr))
+			n.Stack.AddStaticNeighbor(nicID, networkProtocol(neigh.IP), neigh.IP, tcpip.LinkAddress(neigh.HardwareAddr))
 		}
 	}
 
@@ -420,19 +413,15 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 
 // createNICWithAddrs creates a NIC in the network stack and adds the given
 // addresses.
-func (n *Network) createNICWithAddrs(id tcpip.NICID, ep stack.LinkEndpoint, opts stack.NICOptions, addrs []sentryapi.IPWithPrefix) error {
+func (n *Network) createNICWithAddrs(id tcpip.NICID, ep stack.LinkEndpoint, opts stack.NICOptions, addrs []netip.Prefix) error {
 	if err := n.Stack.CreateNICWithOptions(id, ep, opts); err != nil {
 		return fmt.Errorf("CreateNICWithOptions(%d, _, %+v) failed: %v", id, opts, err)
 	}
 
 	for _, addr := range addrs {
-		proto, tcpipAddr := ipToAddressAndProto(addr.Address)
 		protocolAddr := tcpip.ProtocolAddress{
-			Protocol: proto,
-			AddressWithPrefix: tcpip.AddressWithPrefix{
-				Address:   tcpipAddr,
-				PrefixLen: addr.PrefixLen,
-			},
+			Protocol:          networkProtocol(addr.Addr()),
+			AddressWithPrefix: addr,
 		}
 		if err := n.Stack.AddProtocolAddress(id, protocolAddr, stack.AddressProperties{}); err != nil {
 			return fmt.Errorf("AddProtocolAddress(%d, %+v, {}) failed: %s", id, protocolAddr, err)
@@ -441,25 +430,10 @@ func (n *Network) createNICWithAddrs(id tcpip.NICID, ep stack.LinkEndpoint, opts
 	return nil
 }
 
-// ipToAddressAndProto converts IP to tcpip.Address and a protocol number.
-//
-// Note: don't use 'len(ip)' to determine IP version because length is always 16.
-func ipToAddressAndProto(ip net.IP) (tcpip.NetworkProtocolNumber, tcpip.Address) {
-	if i4 := ip.To4(); i4 != nil {
-		return ipv4.ProtocolNumber, tcpip.AddrFromSlice(i4)
+// networkProtocol returns the network protocol for addr.
+func networkProtocol(addr netip.Addr) tcpip.NetworkProtocolNumber {
+	if addr.Is4() {
+		return ipv4.ProtocolNumber
 	}
-	return ipv6.ProtocolNumber, tcpip.AddrFromSlice(ip)
-}
-
-// ipToAddress converts IP to tcpip.Address, ignoring the protocol.
-func ipToAddress(ip net.IP) tcpip.Address {
-	_, addr := ipToAddressAndProto(ip)
-	return addr
-}
-
-// ipMaskToAddressMask converts IPMask to tcpip.AddressMask, ignoring the
-// protocol.
-func ipMaskToAddressMask(ipMask net.IPMask) tcpip.AddressMask {
-	addr := ipToAddress(net.IP(ipMask))
-	return tcpip.MaskFromBytes(addr.AsSlice())
+	return ipv6.ProtocolNumber
 }

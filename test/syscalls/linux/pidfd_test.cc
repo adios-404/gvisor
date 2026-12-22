@@ -705,6 +705,30 @@ TEST(PidfdTest, InvalidPidfd) {
   EXPECT_THAT(PidfdGetfd(kNotAPidfd, 0, 0), PosixErrorIs(EBADF));
 }
 
+// Only /proc/PID itself is a pidfd, not the files and directories under it.
+TEST(PidfdTest, ProcPidFdinfoIsNotAPidfd) {
+  const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(
+      Open("/proc/self/fdinfo", O_RDONLY | O_DIRECTORY));
+  EXPECT_THAT(PidfdSendSignal(fd.get(), 0, nullptr, 0),
+              SyscallFailsWithErrno(EBADF));
+  EXPECT_THAT(setns(fd.get(), 0), SyscallFailsWithErrno(EINVAL));
+}
+
+TEST(PidfdTest, ProcPidFdLinkIsNotAPidfd) {
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/self/fd/0", O_PATH | O_NOFOLLOW));
+  EXPECT_THAT(PidfdSendSignal(fd.get(), 0, nullptr, 0),
+              SyscallFailsWithErrno(EBADF));
+}
+
+TEST(PidfdTest, ProcPidStatusIsNotAPidfd) {
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/self/status", O_RDONLY));
+  EXPECT_THAT(PidfdSendSignal(fd.get(), 0, nullptr, 0),
+              SyscallFailsWithErrno(EBADF));
+  EXPECT_THAT(setns(fd.get(), 0), SyscallFailsWithErrno(EINVAL));
+}
+
 TEST(PidfdTest, WaitSingleState) {
   pid_t child = -1;
   auto pidfd =
@@ -795,6 +819,72 @@ TEST(PidfdTest, WaitNonblock) {
               SyscallSucceeds());
   EXPECT_EQ(info.si_code, CLD_KILLED);
   cleanup.Release();
+}
+
+// Checks that waitid(P_PIDFD) on the pidfd of a child that has already been
+// reaped fails with ECHILD, with and without WNOHANG and O_NONBLOCK.
+//
+// An unrelated child that has exited but is not yet reaped is kept around
+// while the checks run, so that ECHILD can't come from an implementation that
+// treats the pidfd as "wait for any child". That child must be left alone.
+void ExpectWaitReapedFailsWithECHILD(int pidfd) {
+  constexpr int kOtherExitCode = 42;
+  pid_t other = -1;
+  auto other_pidfd = ASSERT_NO_ERRNO_AND_VALUE(
+      Clone3Pidfd(other, []() { _exit(kOtherExitCode); }));
+  ScopedChildReaper other_cleanup(other);
+
+  // Wait for the other child to become a zombie without reaping it.
+  siginfo_t info = {};
+  ASSERT_THAT(RetryEINTR(waitid)(P_PID, other, &info, WEXITED | WNOWAIT),
+              SyscallSucceeds());
+
+  EXPECT_THAT(RetryEINTR(waitid)(P_PIDFD, pidfd, &info, WEXITED),
+              SyscallFailsWithErrno(ECHILD));
+  EXPECT_THAT(RetryEINTR(waitid)(P_PIDFD, pidfd, &info, WEXITED | WNOHANG),
+              SyscallFailsWithErrno(ECHILD));
+
+  int flags = fcntl(pidfd, F_GETFL, 0);
+  ASSERT_THAT(flags, SyscallSucceeds());
+  ASSERT_THAT(fcntl(pidfd, F_SETFL, flags | O_NONBLOCK), SyscallSucceeds());
+  EXPECT_THAT(RetryEINTR(waitid)(P_PIDFD, pidfd, &info, WEXITED),
+              SyscallFailsWithErrno(ECHILD));
+
+  // The unrelated child must still be there to reap.
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(other, &status, 0),
+              SyscallSucceedsWithValue(other));
+  other_cleanup.Release();
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kOtherExitCode)
+      << "status = " << status;
+}
+
+TEST(PidfdTest, WaitChildReapedViaPidfdFails) {
+  pid_t child = -1;
+  auto pidfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Clone3Pidfd(child, []() { _exit(0); }));
+  ScopedChildReaper cleanup(child);
+
+  siginfo_t info = {};
+  ASSERT_THAT(RetryEINTR(waitid)(P_PIDFD, pidfd.get(), &info, WEXITED),
+              SyscallSucceeds());
+  cleanup.Release();
+
+  ExpectWaitReapedFailsWithECHILD(pidfd.get());
+}
+
+TEST(PidfdTest, WaitChildReapedViaWaitpidFails) {
+  pid_t child = -1;
+  auto pidfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Clone3Pidfd(child, []() { _exit(0); }));
+  ScopedChildReaper cleanup(child);
+
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+              SyscallSucceedsWithValue(child));
+  cleanup.Release();
+
+  ExpectWaitReapedFailsWithECHILD(pidfd.get());
 }
 
 TEST(PidfdTest, Poll) {

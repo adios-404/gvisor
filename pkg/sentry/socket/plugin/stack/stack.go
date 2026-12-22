@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/socket/plugin"
 	"gvisor.dev/gvisor/pkg/sentry/socket/plugin/cgo"
+	"gvisor.dev/gvisor/pkg/tcpip"
 )
 
 // Stack is a struct that interacts with third-party network stack.
@@ -84,8 +85,18 @@ func (s *Stack) SupportsIPv6() bool {
 	return true
 }
 
+// MulticastGroups implements inet.Stack.MulticastGroups.
+func (*Stack) MulticastGroups(int) map[int32][]inet.MulticastGroup {
+	return nil
+}
+
 // Destroy implements inet.Stack.Destroy.
 func (*Stack) Destroy() {
+}
+
+// Forwarding implements inet.Stack.Forwarding.
+func (*Stack) Forwarding(tcpip.NetworkProtocolNumber) bool {
+	return false
 }
 
 // EnableSaveRestore implements inet.Stack.EnableSaveRestore.

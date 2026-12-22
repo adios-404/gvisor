@@ -21,9 +21,12 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+)
 
-	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/header"
+var (
+	ipv4Broadcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+	// ipv4CurrentNetwork is 0.0.0.0/8, the "this network" block.
+	ipv4CurrentNetwork = netip.PrefixFrom(netip.IPv4Unspecified(), 8)
 )
 
 // Options configures an egress Filter.
@@ -36,18 +39,18 @@ type Options struct {
 	// filter. If nil, New queries the host network interfaces using
 	// net.InterfaceAddrs(). This query must be performed before seccomp filters
 	// are installed.
-	LocalAddrs []net.IP
+	LocalAddrs []netip.Addr
 }
 
 // Filter validates whether a destination is permitted for outbound traffic.
 type Filter struct {
 	allowLoopback bool
-	localAddrs    map[tcpip.Address]struct{}
+	localAddrs    map[netip.Addr]struct{}
 }
 
 // New creates a new Filter with the given options.
 func New(opts Options) (*Filter, error) {
-	localAddrs := make(map[tcpip.Address]struct{})
+	localAddrs := make(map[netip.Addr]struct{})
 	if opts.LocalAddrs != nil {
 		for _, ip := range opts.LocalAddrs {
 			recordLocalIP(localAddrs, ip)
@@ -58,12 +61,18 @@ func New(opts Options) (*Filter, error) {
 			return nil, fmt.Errorf("querying interface addresses: %w", err)
 		}
 		for _, a := range addrs {
-			var ip net.IP
+			var raw []byte
 			switch v := a.(type) {
 			case *net.IPNet:
-				ip = v.IP
+				raw = v.IP
 			case *net.IPAddr:
-				ip = v.IP
+				raw = v.IP
+			default:
+				return nil, fmt.Errorf("unexpected interface address type %T", a)
+			}
+			ip, ok := netip.AddrFromSlice(raw)
+			if !ok {
+				return nil, fmt.Errorf("invalid interface address %v", a)
 			}
 			recordLocalIP(localAddrs, ip)
 		}
@@ -74,24 +83,21 @@ func New(opts Options) (*Filter, error) {
 	}, nil
 }
 
-func recordLocalIP(m map[tcpip.Address]struct{}, ip net.IP) {
-	if ip == nil {
-		return
-	}
-	netAddr, ok := netip.AddrFromSlice(ip)
-	if !ok || !netAddr.IsValid() || (netAddr.BitLen() != 32 && netAddr.BitLen() != 128) || netAddr.IsLoopback() {
-		return
-	}
-	netAddr = netAddr.Unmap()
-	if netAddr.BitLen() == 32 {
-		m[tcpip.AddrFrom4(netAddr.As4())] = struct{}{}
-	} else if netAddr.BitLen() == 128 {
-		m[tcpip.AddrFrom16(netAddr.As16())] = struct{}{}
+// addressKey compares host addresses independent of IPv6 interface zones or
+// IPv4-mapped encoding. The filter denies a local address on every interface.
+func addressKey(addr netip.Addr) netip.Addr {
+	return addr.Unmap().WithZone("")
+}
+
+func recordLocalIP(m map[netip.Addr]struct{}, addr netip.Addr) {
+	addr = addressKey(addr)
+	if addr.IsValid() && !addr.IsLoopback() {
+		m[addr] = struct{}{}
 	}
 }
 
 // Allows reports whether the destination (addr, port) is permitted.
-func (f *Filter) Allows(addr tcpip.Address, port uint16) bool {
+func (f *Filter) Allows(addr netip.Addr, port uint16) bool {
 	if port == 0 {
 		return false
 	}
@@ -101,33 +107,21 @@ func (f *Filter) Allows(addr tcpip.Address, port uint16) bool {
 // AllowsAddr reports whether the destination address is permitted. It applies
 // the same address rules as Allows, but no port rule. Use it for traffic that
 // has no port, for example ICMP or IP fragments after the first.
-func (f *Filter) AllowsAddr(addr tcpip.Address) bool {
-	if f == nil {
+func (f *Filter) AllowsAddr(addr netip.Addr) bool {
+	if f == nil || !addr.IsValid() {
 		return false
 	}
-	if addr.BitLen() != header.IPv4AddressSizeBits && addr.BitLen() != header.IPv6AddressSizeBits {
-		return false
-	}
-	netAddr, ok := netip.AddrFromSlice(addr.AsSlice())
-	if !ok || !netAddr.IsValid() || (netAddr.BitLen() != 32 && netAddr.BitLen() != 128) {
-		return false
-	}
-	netAddr = netAddr.Unmap()
-	if netAddr.BitLen() == 32 {
-		addr = tcpip.AddrFrom4(netAddr.As4())
-	} else {
-		addr = tcpip.AddrFrom16(netAddr.As16())
-	}
+	addr = addressKey(addr)
 	if _, isLocal := f.localAddrs[addr]; isLocal {
 		return false
 	}
-	if netAddr.IsLoopback() {
+	if addr.IsLoopback() {
 		return f.allowLoopback
 	}
-	if netAddr.IsUnspecified() || netAddr.IsMulticast() || netAddr.IsLinkLocalUnicast() || netAddr.IsLinkLocalMulticast() || netAddr.IsInterfaceLocalMulticast() {
+	if addr.IsUnspecified() || addr.IsMulticast() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsInterfaceLocalMulticast() {
 		return false
 	}
-	if addr == header.IPv4Broadcast || header.IPv4CurrentNetworkSubnet.Contains(addr) {
+	if addr == ipv4Broadcast || ipv4CurrentNetwork.Contains(addr) {
 		return false
 	}
 	return true

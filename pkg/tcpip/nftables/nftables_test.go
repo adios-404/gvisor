@@ -19,12 +19,14 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"net/netip"
 	"reflect"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -182,8 +184,8 @@ var (
 			TTL:            arbitraryTimeToLive,
 			Protocol:       uint8(tcpTransportProtocol),
 			Checksum:       0,
-			SrcAddr:        tcpip.AddrFrom4(arbitraryIPv4AddrB),
-			DstAddr:        tcpip.AddrFrom4(arbitraryIPv4AddrB2),
+			SrcAddr:        netip.AddrFrom4(arbitraryIPv4AddrB),
+			DstAddr:        netip.AddrFrom4(arbitraryIPv4AddrB2),
 			Options:        nil,
 		}
 	}
@@ -201,8 +203,8 @@ var (
 			PayloadLength:     uint16(ipv6MinPayloadLength),
 			TransportProtocol: tcpTransportProtocol,
 			HopLimit:          arbitraryTimeToLive,
-			SrcAddr:           tcpip.AddrFrom16(arbitraryIPv6AddrB),
-			DstAddr:           tcpip.AddrFrom16(arbitraryIPv6AddrB2),
+			SrcAddr:           netip.AddrFrom16(arbitraryIPv6AddrB),
+			DstAddr:           netip.AddrFrom16(arbitraryIPv6AddrB2),
 		}
 	}
 
@@ -1761,7 +1763,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 			pkt:   makeIPv4Packet(header.IPv4MinimumSize, arbitraryIPv4Fields()),
 			outPkt: func() *stack.PacketBuffer {
 				fields := arbitraryIPv4Fields()
-				fields.SrcAddr = tcpip.AddrFrom4(arbitraryIPv4AddrB2)
+				fields.SrcAddr = netip.AddrFrom4(arbitraryIPv4AddrB2)
 				return makeIPv4Packet(header.IPv4MinimumSize, fields)
 			}(),
 			op1: mustCreateImmediate(t, linux.NFT_REG_1, arbitraryIPv4AddrB2[:], Verdict{}),
@@ -1772,7 +1774,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 			pkt:   makeIPv4Packet(header.IPv4MinimumSize, arbitraryIPv4Fields()),
 			outPkt: func() *stack.PacketBuffer {
 				fields := arbitraryIPv4Fields()
-				fields.DstAddr = tcpip.AddrFrom4(arbitraryIPv4AddrB)
+				fields.DstAddr = netip.AddrFrom4(arbitraryIPv4AddrB)
 				return makeIPv4Packet(header.IPv4MinimumSize, fields)
 			}(),
 			op1: mustCreateImmediate(t, linux.NFT_REG_4, arbitraryIPv4AddrB[:], Verdict{}),
@@ -1818,7 +1820,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 			pkt:   makeIPv6Packet(header.IPv6MinimumSize, arbitraryIPv6Fields()),
 			outPkt: func() *stack.PacketBuffer {
 				fields := arbitraryIPv6Fields()
-				fields.SrcAddr = tcpip.AddrFrom16(arbitraryIPv6AddrB2)
+				fields.SrcAddr = netip.AddrFrom16(arbitraryIPv6AddrB2)
 				return makeIPv6Packet(header.IPv6MinimumSize, fields)
 			}(),
 			op1: mustCreateImmediate(t, linux.NFT_REG_1, arbitraryIPv6AddrB2[:], Verdict{}),
@@ -1829,7 +1831,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 			pkt:   makeIPv6Packet(header.IPv6MinimumSize, arbitraryIPv6Fields()),
 			outPkt: func() *stack.PacketBuffer {
 				fields := arbitraryIPv6Fields()
-				fields.DstAddr = tcpip.AddrFrom16(arbitraryIPv6AddrB)
+				fields.DstAddr = netip.AddrFrom16(arbitraryIPv6AddrB)
 				return makeIPv6Packet(header.IPv6MinimumSize, fields)
 			}(),
 			op1: mustCreateImmediate(t, linux.NFT_REG_3, arbitraryIPv6AddrB[:], Verdict{}),
@@ -1953,7 +1955,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 			pkt:   makeIPv4TCPPacket(header.IPv4MinimumSize+header.TCPMinimumSize, arbitraryIPv4Fields(), arbitraryTCPFields()),
 			outPkt: func() *stack.PacketBuffer {
 				ipFields := arbitraryIPv4Fields()
-				ipFields.SrcAddr = tcpip.AddrFrom4(arbitraryIPv4AddrB2)
+				ipFields.SrcAddr = netip.AddrFrom4(arbitraryIPv4AddrB2)
 				return makeIPv4TCPPacket(header.IPv4MinimumSize+header.TCPMinimumSize, ipFields, arbitraryTCPFields())
 			}(),
 			op1: mustCreateImmediate(t, linux.NFT_REG_1, arbitraryIPv4AddrB2[:], Verdict{}),
@@ -1964,7 +1966,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 			pkt:   makeIPv4TCPPacket(header.IPv4MinimumSize+header.TCPMinimumSize, arbitraryIPv4Fields(), arbitraryTCPFields()),
 			outPkt: func() *stack.PacketBuffer {
 				ipFields := arbitraryIPv4Fields()
-				ipFields.DstAddr = tcpip.AddrFrom4(arbitraryIPv4AddrB)
+				ipFields.DstAddr = netip.AddrFrom4(arbitraryIPv4AddrB)
 				return makeIPv4TCPPacket(header.IPv4MinimumSize+header.TCPMinimumSize, ipFields, arbitraryTCPFields())
 			}(),
 			op1: mustCreateImmediate(t, linux.NFT_REG_4, arbitraryIPv4AddrB[:], Verdict{}),
@@ -2079,7 +2081,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 			pkt:   makeIPv6TCPPacket(header.IPv6MinimumSize+header.TCPMinimumSize, arbitraryIPv6Fields(), arbitraryTCPFields()),
 			outPkt: func() *stack.PacketBuffer {
 				fields := arbitraryIPv6Fields()
-				fields.SrcAddr = tcpip.AddrFrom16(arbitraryIPv6AddrB2)
+				fields.SrcAddr = netip.AddrFrom16(arbitraryIPv6AddrB2)
 				return makeIPv6TCPPacket(header.IPv6MinimumSize+header.TCPMinimumSize, fields, arbitraryTCPFields())
 			}(),
 			op1: mustCreateImmediate(t, linux.NFT_REG_1, arbitraryIPv6AddrB2[:], Verdict{}),
@@ -2090,7 +2092,7 @@ func TestEvaluatePayloadSet(t *testing.T) {
 			pkt:   makeIPv6TCPPacket(header.IPv6MinimumSize+header.TCPMinimumSize, arbitraryIPv6Fields(), arbitraryTCPFields()),
 			outPkt: func() *stack.PacketBuffer {
 				fields := arbitraryIPv6Fields()
-				fields.DstAddr = tcpip.AddrFrom16(arbitraryIPv6AddrB)
+				fields.DstAddr = netip.AddrFrom16(arbitraryIPv6AddrB)
 				return makeIPv6TCPPacket(header.IPv6MinimumSize+header.TCPMinimumSize, fields, arbitraryTCPFields())
 			}(),
 			op1: mustCreateImmediate(t, linux.NFT_REG_3, arbitraryIPv6AddrB[:], Verdict{}),
@@ -2356,7 +2358,7 @@ func TestEvaluateCounter(t *testing.T) {
 	// Creates a counter operation.
 	counter := newCounter(0, 0)
 	// Defines the packets to be used in the test.
-	desiredIpv4Address := tcpip.AddrFrom4(arbitraryIPv4AddrB)
+	desiredIpv4Address := netip.AddrFrom4(arbitraryIPv4AddrB)
 	countedIPv4Pkt := func() *stack.PacketBuffer {
 		fields := arbitraryIPv4Fields()
 		fields.SrcAddr = desiredIpv4Address
@@ -2364,7 +2366,7 @@ func TestEvaluateCounter(t *testing.T) {
 	}
 	uncountedIPv4Pkt := func() *stack.PacketBuffer {
 		fields := arbitraryIPv4Fields()
-		fields.SrcAddr = tcpip.AddrFrom4(arbitraryIPv4AddrB2)
+		fields.SrcAddr = netip.AddrFrom4(arbitraryIPv4AddrB2)
 		return makeIPv4Packet(header.IPv4MinimumSize, fields)
 	}
 	pkts := []*stack.PacketBuffer{countedIPv4Pkt(), uncountedIPv4Pkt(), countedIPv4Pkt(), countedIPv4Pkt(),
@@ -2514,7 +2516,7 @@ func TestEvaluateRoute(t *testing.T) {
 			tname: "load nexthop4 key to 4-byte register",
 			pkt: func() *stack.PacketBuffer {
 				pkt := makeIPv4Packet(header.IPv6MinimumSize, arbitraryIPv4Fields())
-				pkt.EgressRoute.NextHop = tcpip.AddrFrom4(arbitraryIPv4AddrB)
+				pkt.EgressRoute.NextHop = netip.AddrFrom4(arbitraryIPv4AddrB)
 				return pkt
 			}(),
 			op1: mustCreateRoute(t, linux.NFT_RT_NEXTHOP4, linux.NFT_REG32_06),
@@ -2524,7 +2526,7 @@ func TestEvaluateRoute(t *testing.T) {
 			tname: "load nexthop4 key to 16-byte register",
 			pkt: func() *stack.PacketBuffer {
 				pkt := makeIPv4Packet(header.IPv6MinimumSize, arbitraryIPv4Fields())
-				pkt.EgressRoute.NextHop = tcpip.AddrFrom4(arbitraryIPv4AddrB2)
+				pkt.EgressRoute.NextHop = netip.AddrFrom4(arbitraryIPv4AddrB2)
 				return pkt
 			}(),
 			op1: mustCreateRoute(t, linux.NFT_RT_NEXTHOP4, linux.NFT_REG_3),
@@ -2535,7 +2537,7 @@ func TestEvaluateRoute(t *testing.T) {
 			tname: "load nexthop6 key to 16-byte register",
 			pkt: func() *stack.PacketBuffer {
 				pkt := makeIPv6Packet(header.IPv6MinimumSize, arbitraryIPv6Fields())
-				pkt.EgressRoute.NextHop = tcpip.AddrFrom16(arbitraryIPv6AddrB)
+				pkt.EgressRoute.NextHop = netip.AddrFrom16(arbitraryIPv6AddrB)
 				return pkt
 			}(),
 			op1: mustCreateRoute(t, linux.NFT_RT_NEXTHOP6, linux.NFT_REG_1),
@@ -3622,7 +3624,6 @@ func TestLoopCheckOnRegisterAndUnregister(t *testing.T) {
 							}
 						}
 					}
-					// Note: this is where the loop checking is triggered.
 					if err := chain.RegisterRule(rule, -1); err != nil {
 						if !test.shouldErr {
 							t.Fatalf("unexpected error for RegisterRule: %v", err)
@@ -3637,6 +3638,17 @@ func TestLoopCheckOnRegisterAndUnregister(t *testing.T) {
 				if chainInit.RuleCount() != chain.RuleCount() {
 					t.Fatalf("not all rules added to chain")
 				}
+			}
+
+			// Loop checking runs at commit time.
+			if err := nf.CanCommitTables(); err != nil {
+				if !test.shouldErr {
+					t.Fatalf("unexpected error for CanCommitTables: %v", err)
+				}
+				return
+			}
+			if test.shouldErr {
+				t.Fatalf("expected error from RegisterRule or CanCommitTables, got nil")
 			}
 
 			// Runs evaluation and checks verdict.
@@ -5845,7 +5857,7 @@ func TestCompatOperationDeepCopy(t *testing.T) {
 				info: natTargetInfo{
 					netProto:      header.IPv4ProtocolNumber,
 					natType:       stack.SNAT,
-					address:       tcpip.AddrFrom4([4]byte{192, 168, 1, 1}),
+					address:       netip.AddrFrom4([4]byte{192, 168, 1, 1}),
 					changeAddress: true,
 					changePort:    true,
 					portsOrIdents: stack.PortOrIdentRange{
@@ -5855,7 +5867,7 @@ func TestCompatOperationDeepCopy(t *testing.T) {
 				},
 				infoData: []byte{1, 2, 3},
 			},
-			opts: cmp.AllowUnexported(compatNATTarget{}, natTargetInfo{}),
+			opts: cmp.Options{cmp.AllowUnexported(compatNATTarget{}), cmpopts.EquateComparable(natTargetInfo{})},
 		},
 		{
 			name: "noop match",
@@ -6004,7 +6016,7 @@ func TestCompatOpCompatibility(t *testing.T) {
 	}
 }
 
-func makeUDPv4Packet(srcAddr, dstAddr tcpip.Address, srcPort, dstPort uint16) *stack.PacketBuffer {
+func makeUDPv4Packet(srcAddr, dstAddr netip.Addr, srcPort, dstPort uint16) *stack.PacketBuffer {
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 		ReserveHeaderBytes: header.IPv4MinimumSize + header.UDPMinimumSize,
 	})
@@ -6032,8 +6044,8 @@ func makeUDPv4Packet(srcAddr, dstAddr tcpip.Address, srcPort, dstPort uint16) *s
 
 // TestCompatCTMatchEvaluation tests evaluation of compatCTMatch with tracked and untracked packets.
 func TestCompatCTMatchEvaluation(t *testing.T) {
-	srcAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 1})
-	dstAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 2})
+	srcAddr := netip.AddrFrom4([4]byte{10, 0, 0, 1})
+	dstAddr := netip.AddrFrom4([4]byte{10, 0, 0, 2})
 	const srcPort = 1234
 	const dstPort = 5678
 
@@ -6224,8 +6236,8 @@ func TestCompatAddrtypeMatchEvaluation(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		matchInfo   addrTypeMatchInfo
-		srcAddr     tcpip.Address
-		dstAddr     tcpip.Address
+		srcAddr     netip.Addr
+		dstAddr     netip.Addr
 		hasRoute    bool
 		noNetHeader bool
 		wantVerdict uint32
@@ -6264,7 +6276,7 @@ func TestCompatAddrtypeMatchEvaluation(t *testing.T) {
 				checkSrc:   true,
 				sourceMask: linux.XT_ADDRTYPE_MULTICAST,
 			},
-			srcAddr:     tcpip.AddrFrom4([4]byte{224, 0, 0, 1}),
+			srcAddr:     netip.AddrFrom4([4]byte{224, 0, 0, 1}),
 			wantVerdict: VC(linux.NFT_CONTINUE),
 		},
 		{
@@ -6273,7 +6285,7 @@ func TestCompatAddrtypeMatchEvaluation(t *testing.T) {
 				checkDst: true,
 				destMask: linux.XT_ADDRTYPE_MULTICAST,
 			},
-			dstAddr:     tcpip.AddrFrom4([4]byte{224, 0, 0, 1}),
+			dstAddr:     netip.AddrFrom4([4]byte{224, 0, 0, 1}),
 			wantVerdict: VC(linux.NFT_CONTINUE),
 		},
 		{
@@ -6282,7 +6294,7 @@ func TestCompatAddrtypeMatchEvaluation(t *testing.T) {
 				checkSrc:   true,
 				sourceMask: linux.XT_ADDRTYPE_UNICAST,
 			},
-			srcAddr:     tcpip.AddrFrom4([4]byte{10, 0, 0, 1}),
+			srcAddr:     netip.AddrFrom4([4]byte{10, 0, 0, 1}),
 			hasRoute:    true,
 			wantVerdict: VC(linux.NFT_CONTINUE),
 		},
@@ -6292,7 +6304,7 @@ func TestCompatAddrtypeMatchEvaluation(t *testing.T) {
 				checkSrc:   true,
 				sourceMask: linux.XT_ADDRTYPE_UNICAST,
 			},
-			srcAddr:     tcpip.AddrFrom4([4]byte{10, 0, 0, 1}),
+			srcAddr:     netip.AddrFrom4([4]byte{10, 0, 0, 1}),
 			hasRoute:    false,
 			wantVerdict: VC(linux.NFT_BREAK),
 		},
@@ -6305,7 +6317,7 @@ func TestCompatAddrtypeMatchEvaluation(t *testing.T) {
 				destMask:   linux.XT_ADDRTYPE_LOCAL,
 			},
 			srcAddr:     header.IPv4Broadcast,
-			dstAddr:     tcpip.AddrFrom4([4]byte{224, 0, 0, 1}),
+			dstAddr:     netip.AddrFrom4([4]byte{224, 0, 0, 1}),
 			wantVerdict: VC(linux.NFT_BREAK),
 		},
 		{
@@ -6328,10 +6340,10 @@ func TestCompatAddrtypeMatchEvaluation(t *testing.T) {
 				pkt = stack.NewPacketBuffer(stack.PacketBufferOptions{})
 			} else {
 				fields := arbitraryIPv4Fields()
-				if tc.srcAddr.Len() > 0 {
+				if tc.srcAddr.IsValid() {
 					fields.SrcAddr = tc.srcAddr
 				}
-				if tc.dstAddr.Len() > 0 {
+				if tc.dstAddr.IsValid() {
 					fields.DstAddr = tc.dstAddr
 				}
 				pkt = makeIPv4Packet(header.IPv4MinimumSize, fields)
@@ -6422,12 +6434,12 @@ const (
 )
 
 var (
-	oifEth0Addr   = tcpip.AddrFrom4([4]byte{198, 51, 100, 1})
-	oifBr0Addr    = tcpip.AddrFrom4([4]byte{192, 0, 2, 1})
-	oifBr0Bcast   = tcpip.AddrFrom4([4]byte{192, 0, 2, 255})
-	oifGateway    = tcpip.AddrFrom4([4]byte{198, 51, 100, 254})
-	oifClient     = tcpip.AddrFrom4([4]byte{10, 0, 0, 2})
-	oifRemote     = tcpip.AddrFrom4([4]byte{203, 0, 113, 7})
+	oifEth0Addr   = netip.AddrFrom4([4]byte{198, 51, 100, 1})
+	oifBr0Addr    = netip.AddrFrom4([4]byte{192, 0, 2, 1})
+	oifBr0Bcast   = netip.AddrFrom4([4]byte{192, 0, 2, 255})
+	oifGateway    = netip.AddrFrom4([4]byte{198, 51, 100, 254})
+	oifClient     = netip.AddrFrom4([4]byte{10, 0, 0, 2})
+	oifRemote     = netip.AddrFrom4([4]byte{203, 0, 113, 7})
 	oifRemotePort = uint16(53)
 )
 
@@ -6439,7 +6451,7 @@ func newOutputInterfaceStack(t *testing.T) *stack.Stack {
 	for _, nic := range []struct {
 		id   tcpip.NICID
 		name string
-		addr tcpip.Address
+		addr netip.Addr
 	}{
 		{id: oifEth0NIC, name: "eth0", addr: oifEth0Addr},
 		{id: oifBr0NIC, name: "br0", addr: oifBr0Addr},
@@ -6449,7 +6461,7 @@ func newOutputInterfaceStack(t *testing.T) *stack.Stack {
 		}
 		protoAddr := tcpip.ProtocolAddress{
 			Protocol:          header.IPv4ProtocolNumber,
-			AddressWithPrefix: tcpip.AddressWithPrefix{Address: nic.addr, PrefixLen: 24},
+			AddressWithPrefix: netip.PrefixFrom(nic.addr, 24),
 		}
 		if err := st.AddProtocolAddress(nic.id, protoAddr, stack.AddressProperties{}); err != nil {
 			t.Fatalf("AddProtocolAddress(%d, %+v, {}): %v", nic.id, protoAddr, err)
@@ -6529,7 +6541,7 @@ func TestMetaOutputInterface(t *testing.T) {
 			var r *stack.Route
 			if test.route {
 				var err tcpip.Error
-				r, err = st.FindRoute(0, tcpip.Address{}, oifRemote, header.IPv4ProtocolNumber, false /* multicastLoop */)
+				r, err = st.FindRoute(0, netip.Addr{}, oifRemote, header.IPv4ProtocolNumber, false /* multicastLoop */)
 				if err != nil {
 					t.Fatalf("FindRoute(_, _, %s, _, _): %v", oifRemote, err)
 				}
@@ -6572,7 +6584,7 @@ func TestMasqueradeOutputInterface(t *testing.T) {
 			route    bool
 			outNICID tcpip.NICID
 			want     uint32
-			wantSrc  tcpip.Address
+			wantSrc  netip.Addr
 		}{
 			{name: "no route", outNICID: oifBr0NIC, want: VC(linux.NF_ACCEPT), wantSrc: oifBr0Addr},
 			{name: "no route other interface", outNICID: oifEth0NIC, want: VC(linux.NF_ACCEPT), wantSrc: oifEth0Addr},
@@ -6597,7 +6609,7 @@ func TestMasqueradeOutputInterface(t *testing.T) {
 				outNICID := test.outNICID
 				if test.route {
 					var err tcpip.Error
-					r, err = st.FindRoute(0, tcpip.Address{}, oifRemote, header.IPv4ProtocolNumber, false /* multicastLoop */)
+					r, err = st.FindRoute(0, netip.Addr{}, oifRemote, header.IPv4ProtocolNumber, false /* multicastLoop */)
 					if err != nil {
 						t.Fatalf("FindRoute(_, _, %s, _, _): %v", oifRemote, err)
 					}
@@ -6617,6 +6629,63 @@ func TestMasqueradeOutputInterface(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestSNATWithoutPortRange tests that snat and SNAT without a port range
+// remap a clashing source port into the default range, like
+// net/netfilter/nf_nat_core.c:nf_nat_l4proto_unique_tuple.
+func TestSNATWithoutPortRange(t *testing.T) {
+	for _, target := range []struct {
+		name string
+		ops  func(t *testing.T) []operation
+	}{
+		{name: "snat", ops: func(t *testing.T) []operation {
+			op, err := newNATOp(0 /* NFT_NAT_SNAT */, linux.NFPROTO_IPV4, linux.NFT_REG_1, -1, -1, -1, linux.NF_NAT_RANGE_MAP_IPS)
+			if err != nil {
+				t.Fatalf("newNATOp: %v", err)
+			}
+			return []operation{mustCreateImmediate(t, linux.NFT_REG_1, oifEth0Addr.AsSlice(), Verdict{}), op}
+		}},
+		{name: "SNAT", ops: func(t *testing.T) []operation {
+			return []operation{&compatNATTarget{info: natTargetInfo{
+				netProto:      header.IPv4ProtocolNumber,
+				natType:       stack.SNAT,
+				address:       oifEth0Addr,
+				portsOrIdents: stack.PortOrIdentRange{Start: 0, Size: 1},
+				changeAddress: true,
+			}}}
+		}},
+	} {
+		t.Run(target.name, func(t *testing.T) {
+			st := newOutputInterfaceStack(t)
+			defer st.Destroy()
+			nf := newOutputInterfaceNFTables(t, st, BaseChainTypeNat, target.ops(t)...)
+			nf.InitConnTrackOnce()
+			nf.SetNATState(true)
+
+			// The second client clashes with the first after SNAT.
+			var ports []uint16
+			for _, client := range []netip.Addr{oifClient, netip.AddrFrom4([4]byte{10, 0, 0, 3})} {
+				pkt := makeUDPv4Packet(client, oifRemote, arbitraryPort, oifRemotePort)
+				defer pkt.DecRef()
+				nf.GetConnTrack().GetConnAndUpdatePkt(pkt, false /* skipChecksumValidation */)
+				v, err := nf.EvaluateHook(stack.IP, stack.NFPostrouting, pkt, nil /* route */, oifEth0NIC)
+				if err != nil {
+					t.Fatalf("EvaluateHook for client %s: %v", client, err)
+				}
+				if v.Code != VC(linux.NF_ACCEPT) {
+					t.Fatalf("EvaluateHook for client %s verdict = %s, want %s", client, VerdictCodeToString(v.Code), VerdictCodeToString(VC(linux.NF_ACCEPT)))
+				}
+				ports = append(ports, header.UDP(pkt.TransportHeader().Slice()).SourcePort())
+			}
+			if ports[0] != arbitraryPort {
+				t.Errorf("first source port = %d, want %d", ports[0], arbitraryPort)
+			}
+			if ports[1] == arbitraryPort || ports[1] < 1024 {
+				t.Errorf("second source port = %d, want a port other than %d from 1024 up", ports[1], arbitraryPort)
+			}
+		})
 	}
 }
 
@@ -6683,5 +6752,326 @@ func TestCompatAddrtypeLimitIfaceOut(t *testing.T) {
 				t.Errorf("addrtype --dst-type BROADCAST --limit-iface-out with outNICID=%d verdict = %s, want %s", test.outNICID, VerdictCodeToString(regs.verdict.Code), VerdictCodeToString(test.want))
 			}
 		})
+	}
+}
+
+// addChainOrFail adds a base or regular chain to tab, failing t on error.
+func addChainOrFail(t *testing.T, nf *NFTables, tab *Table, name string, info *BaseChainInfo) *Chain {
+	t.Helper()
+	c, err := nf.AddChainToTable(tab, name, info, "" /* comment */, false /* flag */, 0 /* id */, nil /* udata */, linux.NF_ACCEPT)
+	if err != nil {
+		t.Fatalf("AddChainToTable(%q): %v", name, err)
+	}
+	return c
+}
+
+// addRuleOrFail builds and registers a rule on c, failing t on error.
+func addRuleOrFail(t *testing.T, c *Chain, ops ...operation) {
+	t.Helper()
+	r := &Rule{}
+	for _, op := range ops {
+		if err := r.addOperation(op); err != nil {
+			t.Fatalf("addOperation: %v", err)
+		}
+	}
+	if err := c.RegisterRule(r, -1 /* index */); err != nil {
+		t.Fatalf("RegisterRule(%q): %v", c.name, err)
+	}
+}
+
+// jumpToOrFail creates an immediate jump operation targeting target.
+func jumpToOrFail(t *testing.T, target *Chain) operation {
+	t.Helper()
+	return mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil /* data */, Verdict{Code: VC(linux.NFT_JUMP), Chain: target})
+}
+
+// TestCanCommitTablesAcrossJumps verifies CanCommitTables across jumps and maps.
+func TestCanCommitTablesAcrossJumps(t *testing.T) {
+	baseInfo := func(bcType BaseChainType, hook stack.NFHook) *BaseChainInfo {
+		return &BaseChainInfo{BcType: bcType, Hook: hook, Priority: NewIntPriority(0)}
+	}
+	newMasq := func() operation {
+		return &masqOp{sregProtoMinIdx: -1, sregProtoMaxIdx: -1}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		setup   func(t *testing.T, nf *NFTables, tab *Table)
+		wantErr *syserr.Error
+	}{
+		{
+			name: "shared helper valid for nat but invalid for filter",
+			setup: func(t *testing.T, nf *NFTables, tab *Table) {
+				helper := addChainOrFail(t, nf, tab, "helper", nil /* info */)
+				addRuleOrFail(t, helper, newMasq())
+				natPost := addChainOrFail(t, nf, tab, "nat_post", baseInfo(BaseChainTypeNat, stack.NFPostrouting))
+				filterPost := addChainOrFail(t, nf, tab, "filter_post", baseInfo(BaseChainTypeFilter, stack.NFPostrouting))
+				addRuleOrFail(t, natPost, jumpToOrFail(t, helper))
+				addRuleOrFail(t, filterPost, jumpToOrFail(t, helper))
+			},
+			wantErr: syserr.ErrNotSupported,
+		},
+		{
+			name: "unreachable helper with masq allowed",
+			setup: func(t *testing.T, nf *NFTables, tab *Table) {
+				helper := addChainOrFail(t, nf, tab, "helper", nil /* info */)
+				addRuleOrFail(t, helper, newMasq())
+				addChainOrFail(t, nf, tab, "filter_post", baseInfo(BaseChainTypeFilter, stack.NFPostrouting))
+			},
+		},
+		{
+			name: "verdict map catchall reaching masq from filter rejected",
+			setup: func(t *testing.T, nf *NFTables, tab *Table) {
+				helper := addChainOrFail(t, nf, tab, "helper", nil /* info */)
+				addRuleOrFail(t, helper, newMasq())
+				vmap := &nftSet{
+					name:     "vm",
+					flags:    linux.NFT_SET_MAP,
+					dataType: linux.NFT_DATA_VERDICT,
+					catchAllElem: &nftSetElem{
+						data: dataOrVerdict{isVerdict: true, verdict: Verdict{Code: VC(linux.NFT_JUMP), Chain: helper}},
+					},
+				}
+				base := addChainOrFail(t, nf, tab, "filter_post", baseInfo(BaseChainTypeFilter, stack.NFPostrouting))
+				addRuleOrFail(t, base, &lookupOp{set: vmap, fillData: true, dregIdx: -1})
+			},
+			wantErr: syserr.ErrNotSupported,
+		},
+		{
+			name: "verdict map cycle rejected with EMLINK",
+			setup: func(t *testing.T, nf *NFTables, tab *Table) {
+				helper := addChainOrFail(t, nf, tab, "helper", nil /* info */)
+				vmap := &nftSet{
+					name:     "vm",
+					flags:    linux.NFT_SET_MAP,
+					dataType: linux.NFT_DATA_VERDICT,
+					elements: []nftSetElem{{
+						data: dataOrVerdict{isVerdict: true, verdict: Verdict{Code: VC(linux.NFT_JUMP), Chain: helper}},
+					}},
+				}
+				addRuleOrFail(t, helper, &lookupOp{set: vmap, fillData: true, dregIdx: -1})
+				base := addChainOrFail(t, nf, tab, "filter_in", baseInfo(BaseChainTypeFilter, stack.NFInput))
+				addRuleOrFail(t, base, jumpToOrFail(t, helper))
+			},
+			wantErr: syserr.ErrTooManyLinks,
+		},
+		{
+			name: "depth exceeding jump limit rejected with EMLINK",
+			setup: func(t *testing.T, nf *NFTables, tab *Table) {
+				chains := make([]*Chain, nestedJumpLimit+1)
+				chains[0] = addChainOrFail(t, nf, tab, "base", baseInfo(BaseChainTypeFilter, stack.NFInput))
+				for i := 1; i <= nestedJumpLimit; i++ {
+					chains[i] = addChainOrFail(t, nf, tab, fmt.Sprintf("c%d", i), nil /* info */)
+				}
+				for i := 0; i < nestedJumpLimit; i++ {
+					addRuleOrFail(t, chains[i], jumpToOrFail(t, chains[i+1]))
+				}
+			},
+			wantErr: syserr.ErrTooManyLinks,
+		},
+		{
+			name: "unreachable regular chain cycle allowed",
+			setup: func(t *testing.T, nf *NFTables, tab *Table) {
+				c1 := addChainOrFail(t, nf, tab, "c1", nil /* info */)
+				c2 := addChainOrFail(t, nf, tab, "c2", nil /* info */)
+				addRuleOrFail(t, c1, jumpToOrFail(t, c2))
+				addRuleOrFail(t, c2, jumpToOrFail(t, c1))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nf := newNFTablesStd()
+			tab, err := nf.AddTable(stack.IP, "t", false /* errorOnDuplicate */)
+			if err != nil {
+				t.Fatalf("AddTable: %v", err)
+			}
+			tc.setup(t, nf, tab)
+			got := nf.CanCommitTables()
+			if tc.wantErr == nil {
+				if got != nil {
+					t.Fatalf("CanCommitTables() = %v, want nil", got)
+				}
+				return
+			}
+			if got == nil || got.GetError() != tc.wantErr {
+				t.Fatalf("CanCommitTables() = %v, want %v", got, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestCanCommitTablesDirtyFlag checks per table dirty tracking and reset.
+func TestCanCommitTablesDirtyFlag(t *testing.T) {
+	nf := newNFTablesStd()
+	tab, err := nf.AddTable(stack.IP, "t", false /* errorOnDuplicate */)
+	if err != nil {
+		t.Fatalf("AddTable: %v", err)
+	}
+	info := &BaseChainInfo{BcType: BaseChainTypeFilter, Hook: stack.NFPostrouting, Priority: NewIntPriority(0)}
+	base := addChainOrFail(t, nf, tab, "base", info)
+	helper := addChainOrFail(t, nf, tab, "helper", nil /* info */)
+
+	// Plain verdict, set lookup, and data map lookup keep the table clean.
+	addRuleOrFail(t, base, mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil /* data */, Verdict{Code: VC(linux.NF_ACCEPT)}))
+	addRuleOrFail(t, base, &lookupOp{set: &nftSet{name: "s"}})
+	addRuleOrFail(t, base, &lookupOp{set: &nftSet{name: "dm", flags: linux.NFT_SET_MAP}, fillData: true})
+	if tab.dirty {
+		t.Fatalf("dirty = true after plain base chain rules, want false")
+	}
+
+	// Adding a valid jump marks the table dirty; CanCommitTables clears it.
+	addRuleOrFail(t, base, jumpToOrFail(t, helper))
+	if !tab.dirty {
+		t.Fatalf("dirty = false after base chain jump, want true")
+	}
+	if err := nf.CanCommitTables(); err != nil {
+		t.Fatalf("CanCommitTables() = %v, want nil", err)
+	}
+	if tab.dirty {
+		t.Fatalf("dirty = true after successful CanCommitTables, want false")
+	}
+
+	// Adding an invalid op to helper keeps the table dirty after failure.
+	addRuleOrFail(t, helper, &masqOp{sregProtoMinIdx: -1, sregProtoMaxIdx: -1})
+	if !tab.dirty {
+		t.Fatalf("dirty = false after regular chain rule, want true")
+	}
+	if got := nf.CanCommitTables(); got == nil || got.GetError() != syserr.ErrNotSupported {
+		t.Fatalf("CanCommitTables() = %v, want ErrNotSupported", got)
+	}
+	if !tab.dirty {
+		t.Fatalf("dirty = false after failed CanCommitTables, want true")
+	}
+}
+
+// TestCheckLoopsBottomUpDiamond checks memoized depth and loop validation.
+func TestCheckLoopsBottomUpDiamond(t *testing.T) {
+	nf := newNFTablesStd()
+	tab, err := nf.AddTable(stack.IP, "t", false /* errorOnDuplicate */)
+	if err != nil {
+		t.Fatalf("AddTable: %v", err)
+	}
+
+	// Build a 15 regular chain diamond bottom up with 6 parallel jumps per hop.
+	info := &BaseChainInfo{
+		BcType:   BaseChainTypeFilter,
+		Hook:     stack.NFInput,
+		Priority: NewIntPriority(0),
+	}
+	base := addChainOrFail(t, nf, tab, "base", info)
+	chains := make([]*Chain, nestedJumpLimit-1)
+	for i := range chains {
+		chains[i] = addChainOrFail(t, nf, tab, fmt.Sprintf("c%d", i), nil /* info */)
+	}
+	for i := len(chains) - 2; i >= 0; i-- {
+		for range 6 {
+			addRuleOrFail(t, chains[i], jumpToOrFail(t, chains[i+1]))
+		}
+	}
+	addRuleOrFail(t, base, jumpToOrFail(t, chains[0]))
+	if err := nf.CanCommitTables(); err != nil {
+		t.Fatalf("CanCommitTables() on depth limit diamond = %v, want nil", err)
+	}
+
+	// Revisit c2 at depth 4 after caching it at depth 2; c14 hits depth 16.
+	entry := addChainOrFail(t, nf, tab, "entry", nil /* info */)
+	addRuleOrFail(t, entry, jumpToOrFail(t, chains[2]))
+	addRuleOrFail(t, entry, jumpToOrFail(t, chains[0]))
+	root := addChainOrFail(t, nf, tab, "root", &BaseChainInfo{
+		BcType:   BaseChainTypeFilter,
+		Hook:     stack.NFInput,
+		Priority: NewIntPriority(1),
+	})
+	addRuleOrFail(t, root, jumpToOrFail(t, entry))
+	if got := nf.CanCommitTables(); got == nil || got.GetError() != syserr.ErrTooManyLinks {
+		t.Fatalf("CanCommitTables() = %v, want ErrTooManyLinks", got)
+	}
+}
+
+// TestValidateDataRegisterNegative verifies negative register indices fail.
+func TestValidateDataRegisterNegative(t *testing.T) {
+	if got := validateDataRegister(-1 /* regStartIdx */, 16 /* dataSizeBytes */); got == nil || got.GetError() != syserr.ErrRange {
+		t.Fatalf("validateDataRegister(-1, 16) = %v, want ErrRange", got)
+	}
+}
+
+// TestHasActiveBaseChains checks policy, counter, rule, and dormant gating.
+func TestHasActiveBaseChains(t *testing.T) {
+	nf := newNFTablesStd()
+	tab, err := nf.AddTable(stack.IP, "t", false /* errorOnDuplicate */)
+	if err != nil {
+		t.Fatalf("AddTable: %v", err)
+	}
+
+	// Empty policy accept base chain and regular chains stay inactive.
+	base := addChainOrFail(t, nf, tab, "base", &BaseChainInfo{
+		BcType:   BaseChainTypeFilter,
+		Hook:     stack.NFInput,
+		Priority: NewIntPriority(0),
+	})
+	helper := addChainOrFail(t, nf, tab, "helper", nil /* info */)
+	addRuleOrFail(t, helper, mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil /* data */, Verdict{Code: VC(linux.NF_ACCEPT)}))
+	if nf.HasActiveBaseChains() {
+		t.Fatalf("HasActiveBaseChains() = true with empty accept base chain, want false")
+	}
+
+	// Empty policy accept base chain with policy counter activates nftables.
+	base.SetCounter(&ChainCounter{})
+	if !nf.HasActiveBaseChains() {
+		t.Fatalf("HasActiveBaseChains() = false with policy counter, want true")
+	}
+	base.SetCounter(nil /* counter */)
+
+	// Empty policy drop base chain activates nftables unless table is dormant.
+	if err := base.SetPolicy(linux.NF_DROP); err != nil {
+		t.Fatalf("SetPolicy(NF_DROP): %v", err)
+	}
+	if !nf.HasActiveBaseChains() {
+		t.Fatalf("HasActiveBaseChains() = false with policy drop base chain, want true")
+	}
+	tab.SetDormant(true /* dormant */)
+	if nf.HasActiveBaseChains() {
+		t.Fatalf("HasActiveBaseChains() = true with dormant table, want false")
+	}
+	tab.SetDormant(false /* dormant */)
+
+	// Policy accept base chain with a rule also activates nftables.
+	if err := base.SetPolicy(linux.NF_ACCEPT); err != nil {
+		t.Fatalf("SetPolicy(NF_ACCEPT): %v", err)
+	}
+	addRuleOrFail(t, base, mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil /* data */, Verdict{Code: VC(linux.NF_ACCEPT)}))
+	if !nf.HasActiveBaseChains() {
+		t.Fatalf("HasActiveBaseChains() = false with base chain rule, want true")
+	}
+}
+
+// TestDeferredConnTrackInit checks that conntrack starts only on commit.
+func TestDeferredConnTrackInit(t *testing.T) {
+	nf := newNFTablesStd()
+	tab, err := nf.AddTable(stack.IP, "nat", false /* errorOnDuplicate */)
+	if err != nil {
+		t.Fatalf("AddTable: %v", err)
+	}
+
+	// Adding a NAT base chain marks conntrack needed without starting a reaper.
+	addChainOrFail(t, nf, tab, "post", &BaseChainInfo{
+		BcType:   BaseChainTypeNat,
+		Hook:     stack.NFPostrouting,
+		Priority: NewIntPriority(0),
+	})
+	if nf.GetConnTrack() != nil || nf.connTrackReaper != nil {
+		t.Fatalf("conntrack initialized before commit: ct=%v reaper=%v", nf.GetConnTrack(), nf.connTrackReaper)
+	}
+
+	// Commit time initialization creates conntrack and clears the pending flag.
+	nf.InitConnTrackIfNeeded()
+	if nf.connTrackReaper != nil {
+		defer nf.connTrackReaper.Stop()
+	}
+	if nf.GetConnTrack() == nil || nf.connTrackReaper == nil {
+		t.Fatalf("InitConnTrackIfNeeded did not initialize conntrack")
+	}
+	if nf.connTrackNeeded {
+		t.Fatalf("connTrackNeeded = true after InitConnTrackIfNeeded, want false")
 	}
 }

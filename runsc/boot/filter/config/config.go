@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
@@ -48,17 +49,17 @@ const (
 
 	// HostFSReadOnly means that the Sentry can look up host files and read
 	// their metadata. It cannot create, rename or remove a host file, and it
-	// cannot change the mode or the owner of a host file.
+	// cannot change the mode, owner or extended attributes of a host file.
 	//
 	// The Sentry does not check that a mount is writable before it reopens a
-	// host file for writing or changes an extended attribute, so this level
-	// allows those syscalls. On a read-only host mount, the host denies
-	// them, except the reopen of a special file such as a device.
+	// host file for writing, so this level allows that openat(2) call. On a
+	// read-only host mount, the host denies the reopen, except for a special
+	// file such as a device.
 	HostFSReadOnly
 
-	// HostFSReadWriteExistingFiles means that the Sentry can also change
-	// the mode and the owner of a host file. It cannot create, rename or
-	// remove a host file.
+	// HostFSReadWriteExistingFiles means that the Sentry can also change the
+	// mode, owner and extended attributes of a host file. It cannot create,
+	// rename or remove a host file.
 	HostFSReadWriteExistingFiles
 
 	// HostFSReadWrite means that the Sentry can look up, create, rename and
@@ -226,6 +227,12 @@ func rules(opt Options, vars precompiledseccomp.Values) (seccomp.SyscallRules, s
 	}
 	if opt.HostFS != HostFSNone {
 		s.Merge(hostFilesystemFilters(opt.HostFS, vars))
+	}
+	if opt.HostFS == HostFSReadWrite && (opt.NVProxy || opt.TPUProxy || opt.RDMAProxy) {
+		s.Merge(devGoferFilters())
+	}
+	if !opt.HostNetwork {
+		s.Merge(netstackLinkFilters())
 	}
 	if opt.NVProxy {
 		s.Merge(nvproxy.Filters(opt.NVProxyCaps))
