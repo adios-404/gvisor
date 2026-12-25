@@ -15,6 +15,7 @@
 package boot
 
 import (
+	"errors"
 	"fmt"
 	"math/bits"
 	"os"
@@ -401,7 +402,7 @@ func (r *restorer) restore(l *Loader) error {
 	r.timer.Reached("specs validated")
 
 	tscOffset, willJumpBackwards := r.computeTSCOffset()
-	p, err := createPlatform(l.root.conf, l.root.applicationCores, r.deviceFile, l.sandboxID, r.timer, &l.pinRing, tscOffset)
+	p, err := createPlatform(l.root.conf, l.root.applicationCores, r.deviceFile, l.sandboxID, r.timer, l.parkedFDs.add, tscOffset)
 	if err != nil {
 		return fmt.Errorf("creating platform: %v", err)
 	}
@@ -467,10 +468,6 @@ func (r *restorer) restore(l *Loader) error {
 		}()
 	}
 
-	if err := l.pinRing.Finalize(); err != nil {
-		log.Warningf("PERF: Cannot pin files to the pin ring: %v. This slows down gVisor sandbox teardown.", err)
-	}
-
 	// Seccomp filters have to be applied before vfs restore and before parsing
 	// the state file. Hold l.mu across filter installation and recording
 	// l.hostFS, matching Loader.run.
@@ -500,19 +497,11 @@ func (r *restorer) restore(l *Loader) error {
 				}
 			}
 		}
-		borrowedFDs := make(map[int]struct{})
-		for _, cont := range r.containers {
-			for _, customFD := range cont.passFDs {
-				borrowedFDs[customFD.host.FD()] = struct{}{}
-			}
-		}
 		closedFDs := make(map[int]struct{})
 		for _, rawFD := range restoreMnts.fdmap {
-			if _, borrowed := borrowedFDs[rawFD]; !borrowed {
-				if _, closed := closedFDs[rawFD]; !closed {
-					closedFDs[rawFD] = struct{}{}
-					_ = unix.Close(rawFD)
-				}
+			if _, closed := closedFDs[rawFD]; !closed {
+				closedFDs[rawFD] = struct{}{}
+				_ = unix.Close(rawFD)
 			}
 		}
 	})
@@ -535,7 +524,7 @@ func (r *restorer) restore(l *Loader) error {
 		}
 		for _, customFD := range cont.passFDs {
 			key := host.MakeResourceID(cont.containerName, customFD.guest)
-			restoreMnts.fdmap[key] = customFD.host.FD()
+			restoreMnts.fdmap[key] = customFD.host.Release()
 		}
 	}
 
@@ -923,7 +912,10 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 	defer func() {
 		// This closure is required to capture the final value of err.
 		if err == nil && saveOpts.Resume {
-			go l.postResume()
+			if resumeErr := l.startAsyncResume(); resumeErr != nil {
+				err = resumeErr
+				l.k.OnCheckpointAttempt(err)
+			}
 		} else {
 			l.k.OnCheckpointAttempt(err)
 		}
@@ -931,6 +923,16 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 			l.k.SignalAllFSSaveWaiters(err)
 		}
 	}()
+
+	if err := l.waitRestoreIfInProgress(); err != nil {
+		return err
+	}
+	if err := l.waitResumeForSave(); err != nil {
+		if errors.Is(err, errLoaderDestroyed) {
+			return err
+		}
+		return fmt.Errorf("previous resume failed: %w", err)
+	}
 
 	hostFS, err := l.hostFSAccessForSave()
 	if err != nil {
@@ -975,14 +977,17 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 	return control.Save(l.k, l.watchdog, saveOpts, execOpts)
 }
 
-// postResume runs post-resume work and then completes the checkpoint attempt.
-func (l *Loader) postResume() {
-	err := control.PostResume(l.k, nil)
+// resume runs post checkpoint resume work.
+func (l *Loader) resume(op *resumeOp) {
+	err := control.PostResume(l.k, nil /* timeline */)
+	// Record checkpoint completion before unblocking the next save.
 	l.k.OnCheckpointAttempt(err)
 	if err != nil {
-		log.Warningf("Killing the sandbox after post resume work failed: %v", err)
+		log.Warningf("Killing the sandbox after resume work failed: %v", err)
 		l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+		l.stopIfKilled()
 	}
+	op.finish(err)
 }
 
 func procFiles(conf *config.Config) []string {

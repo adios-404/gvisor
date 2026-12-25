@@ -2,9 +2,10 @@
 
 load("@bazel_gazelle//:def.bzl", _gazelle = "gazelle")
 load("@bazel_lib//lib:run_binary.bzl", _run_binary = "run_binary")
-load("@io_bazel_rules_go//go:def.bzl", "GoArchive", "GoInfo", "GoLibrary", _go_binary = "go_binary", _go_context = "go_context", _go_library = "go_library", _go_path = "go_path", _go_reset_target = "go_reset_target", _go_rule = "go_rule", _go_test = "go_test")
+load("@io_bazel_rules_go//go:def.bzl", "GoArchive", "GoInfo", "GoLibrary", _go_binary = "go_binary", _go_context = "go_context", _go_cross_binary = "go_cross_binary", _go_library = "go_library", _go_path = "go_path", _go_reset_target = "go_reset_target", _go_rule = "go_rule", _go_test = "go_test")
 load("@io_bazel_rules_go//proto:def.bzl", _go_grpc_library = "go_grpc_library", _go_proto_library = "go_proto_library")
-load("//tools/bazeldefs:defs.bzl", "select_arch", "select_system")
+load("@with_cfg.bzl//:with_cfg.bzl", "with_cfg")
+load("//tools/bazeldefs:defs.bzl", "MUSL_PLATFORM_BY_ARCH", "select_arch", "select_system")
 
 gazelle = _gazelle
 
@@ -57,7 +58,7 @@ def _go_proto_or_grpc_library(go_library_func, name, **kwargs):
         importpath = "gvisor.dev/gvisor/" + native.package_name() + "/" + name + "_go_proto",
         proto = ":" + name + "_proto",
         deps = deps,
-        **kwargs
+        **kwargs,
     )
 
 def go_proto_library(name, **kwargs):
@@ -66,24 +67,38 @@ def go_proto_library(name, **kwargs):
 def go_grpc_and_proto_libraries(name, **kwargs):
     _go_proto_or_grpc_library(_go_grpc_library, name, **kwargs)
 
-def go_binary(name, static = False, pure = False, x_defs = None, **kwargs):
+_static_go_test = with_cfg(_go_test).set(
+    "platforms",
+    select({arch: [platform] for arch, platform in MUSL_PLATFORM_BY_ARCH.items()}),
+).build()[0]
+
+def go_binary(name, static = False, pure = None, x_defs = None, static_gomaxprocs = 0, **kwargs):
     """Build a go binary.
 
     Args:
         name: name of the target.
         static: build a static binary.
-        pure: build without cgo.
+        pure: disable cgo if True, require cgo if False, or use the default.
         x_defs: additional definitions.
+        static_gomaxprocs: if not zero, the binary starts with this GOMAXPROCS,
+            unless the GOMAXPROCS environment variable is set. The Go runtime
+            skips looking up the cgroup CPU limit either way.
         **kwargs: rest of the arguments are passed to _go_binary.
     """
+    if static_gomaxprocs < 0:
+        fail("%s: static_gomaxprocs must not be negative" % name)
+    if static_gomaxprocs:
+        # `//tools:go_static_gomaxprocs.patch` adds this variable to the Go
+        # runtime.
+        x_defs = (x_defs or {}) | {"runtime.staticGOMAXPROCS": str(static_gomaxprocs)}
     if "noasan" in kwargs:
         # no-op option, will need to do transitions when sanitizer configs are defined.
         kwargs.pop("noasan")
 
     if static:
         kwargs["static"] = "on"
-    if pure:
-        kwargs["pure"] = "on"
+    if pure != None:
+        kwargs["pure"] = "on" if pure else "off"
     gc_goopts = select({
         "//conditions:default": kwargs.pop("gc_goopts", []),
         "//tools:debug": kwargs.pop("gc_goopts", []) + ["-N", "-l"],
@@ -96,12 +111,35 @@ def go_binary(name, static = False, pure = False, x_defs = None, **kwargs):
         "//tools:lockdep": ["lockdep"],
         "//conditions:default": [],
     })
-    _go_binary(
-        name = name,
-        x_defs = x_defs,
-        gc_goopts = gc_goopts,
-        **kwargs
-    )
+    if static and pure != True:
+        binary = name + "_musl_binary"
+        target_tags = kwargs.pop("tags", [])
+        target_visibility = kwargs.pop("visibility", None)
+        _go_binary(
+            name = binary,
+            x_defs = x_defs,
+            gc_goopts = gc_goopts,
+            # Wildcard builds must enter through the musl transition.
+            tags = target_tags + ["manual"],
+            visibility = ["//visibility:private"],
+            **kwargs,
+        )
+        _go_cross_binary(
+            name = name,
+            target = ":" + binary,
+            # The GNU sysroot supplies shared libc only.
+            platform = select(MUSL_PLATFORM_BY_ARCH),
+            tags = target_tags,
+            testonly = kwargs.get("testonly"),
+            visibility = target_visibility,
+        )
+    else:
+        _go_binary(
+            name = name,
+            x_defs = x_defs,
+            gc_goopts = gc_goopts,
+            **kwargs,
+        )
 
 def go_importpath(target):
     """Returns the importpath for the target."""
@@ -180,7 +218,7 @@ def go_library(name, bazel_cgo = False, bazel_cdeps = [], bazel_clinkopts = [], 
         copts = bazel_copts,
         clinkopts = bazel_clinkopts,
         importpath = importpath,
-        **kwargs
+        **kwargs,
     )
 
 def go_test(name, static = False, pure = False, library = None, **kwargs):
@@ -207,9 +245,10 @@ def go_test(name, static = False, pure = False, library = None, **kwargs):
         "//tools:lockdep": ["lockdep"],
         "//conditions:default": [],
     })
-    _go_test(
+    test_rule = _static_go_test if static and not pure else _go_test
+    test_rule(
         name = name,
-        **kwargs
+        **kwargs,
     )
 
 def go_rule(rule, implementation, **kwargs):

@@ -172,7 +172,7 @@ func dialLoopback(ctx context.Context, network, addr string) (net.Conn, error) {
 		return nil, err
 	}
 	loopbackHost := "127.0.0.1"
-	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+	if ip, err := netip.ParseAddr(host); err == nil && ip.Unmap().Is6() {
 		loopbackHost = "::1"
 	}
 	dialer := net.Dialer{
@@ -408,6 +408,35 @@ func verifyUDPEchoRoundTripProto(t *testing.T, clientStack *stack.Stack, targetA
 	}
 	if err := <-serverErr; err != nil {
 		t.Fatalf("UDP server error: %v", err)
+	}
+}
+
+// TestRunProxyModeExitsWhenPeerClosedBeforeStart verifies that runProxyMode
+// exits cleanly when the sandbox end of the UDS is already closed at startup.
+func TestRunProxyModeExitsWhenPeerClosedBeforeStart(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("unix.Socketpair() failed: %v", err)
+	}
+	_ = unix.Close(fds[1])
+
+	n := &Netgofer{
+		udsFD:          fds[0],
+		mtu:            DefaultMTU,
+		applyCaps:      false,
+		disableSeccomp: true,
+	}
+	proxyExit := make(chan subcommands.ExitStatus, 1)
+	go func() {
+		proxyExit <- n.runProxyMode(&config.Config{RXChecksumOffload: true})
+	}()
+	select {
+	case status := <-proxyExit:
+		if status != subcommands.ExitSuccess {
+			t.Errorf("runProxyMode() = %v, want %v", status, subcommands.ExitSuccess)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("runProxyMode() did not exit with the UDS peer already closed")
 	}
 }
 
@@ -789,7 +818,7 @@ func TestProxyRejectsDisallowedDestinations(t *testing.T) {
 
 	localInterfaceAddr := netip.AddrFrom4([4]byte{198, 51, 100, 99})
 	ef, err := egressfilter.New(egressfilter.Options{
-		LocalAddrs: []net.IP{net.IPv4(198, 51, 100, 99)},
+		LocalAddrs: []netip.Addr{localInterfaceAddr},
 	})
 	if err != nil {
 		t.Fatalf("egressfilter.New: %v", err)

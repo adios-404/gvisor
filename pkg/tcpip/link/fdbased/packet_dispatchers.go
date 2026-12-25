@@ -18,6 +18,8 @@
 package fdbased
 
 import (
+	"fmt"
+
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/rawfile"
@@ -176,12 +178,9 @@ type readVDispatcher struct {
 
 	// buf is the iovec buffer that contains the packet contents.
 	buf *iovecBuffer
-
-	// mgr is the processor goroutine manager.
-	mgr *processorManager
 }
 
-func newReadVDispatcher(fd int, e *endpoint, opts *Options) (linkDispatcher, error) {
+func newReadVDispatcher(fd int, e *endpoint) (linkDispatcher, error) {
 	stopFD, err := stopfd.New()
 	if err != nil {
 		return nil, err
@@ -193,14 +192,11 @@ func newReadVDispatcher(fd int, e *endpoint, opts *Options) (linkDispatcher, err
 	}
 	skipsVnetHdr := d.e.gsoKind == stack.HostGSOSupported
 	d.buf = newIovecBuffer(BufConfig, skipsVnetHdr)
-	d.mgr = newProcessorManager(opts, e)
-	d.mgr.start()
 	return d, nil
 }
 
 func (d *readVDispatcher) release() {
 	d.buf.release()
-	d.mgr.close()
 }
 
 func (d *readVDispatcher) close() {
@@ -208,7 +204,7 @@ func (d *readVDispatcher) close() {
 }
 
 // dispatch reads one packet from the file descriptor and dispatches it.
-func (d *readVDispatcher) dispatch() (bool, tcpip.Error) {
+func (d *readVDispatcher) dispatch(processors *processorManager) (bool, tcpip.Error) {
 	n, errno := rawfile.BlockingReadvUntilStopped(d.EFD, d.fd, d.buf.nextIovecs())
 	if n <= 0 || errno != 0 {
 		return false, tcpip.TranslateErrno(errno)
@@ -226,8 +222,8 @@ func (d *readVDispatcher) dispatch() (bool, tcpip.Error) {
 	if !d.e.parseInboundHeader(pkt, addr) {
 		return true, nil
 	}
-	d.mgr.queuePacket(pkt, d.e.hdrSize > 0)
-	d.mgr.wakeReady()
+	processors.queuePacket(pkt, d.e.hdrSize > 0)
+	processors.wakeReady()
 	return true, nil
 }
 
@@ -255,8 +251,11 @@ type recvMMsgDispatcher struct {
 	// pkts is reused to avoid allocations.
 	pkts stack.PacketBufferList
 
-	// mgr is the processor goroutine manager.
-	mgr *processorManager
+	// emptyIsEOF is true if a zero-length message means that the peer
+	// closed the connection. This is true only for connection-oriented
+	// sockets. On other sockets, such as SOCK_DGRAM, a zero-length message
+	// is a valid empty datagram.
+	emptyIsEOF bool
 }
 
 const (
@@ -265,24 +264,27 @@ const (
 	MaxMsgsPerRecv = 8
 )
 
-func newRecvMMsgDispatcher(fd int, e *endpoint, opts *Options) (linkDispatcher, error) {
+func newRecvMMsgDispatcher(fd int, e *endpoint) (linkDispatcher, error) {
+	sockType, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_TYPE)
+	if err != nil {
+		return nil, fmt.Errorf("unix.GetsockoptInt(%d, SOL_SOCKET, SO_TYPE) = %v", fd, err)
+	}
 	stopFD, err := stopfd.New()
 	if err != nil {
 		return nil, err
 	}
 	d := &recvMMsgDispatcher{
-		StopFD:  stopFD,
-		fd:      fd,
-		e:       e,
-		bufs:    make([]*iovecBuffer, MaxMsgsPerRecv),
-		msgHdrs: make([]rawfile.MMsgHdr, MaxMsgsPerRecv),
+		StopFD:     stopFD,
+		fd:         fd,
+		e:          e,
+		bufs:       make([]*iovecBuffer, MaxMsgsPerRecv),
+		msgHdrs:    make([]rawfile.MMsgHdr, MaxMsgsPerRecv),
+		emptyIsEOF: sockType == unix.SOCK_SEQPACKET || sockType == unix.SOCK_STREAM,
 	}
 	skipsVnetHdr := d.e.gsoKind == stack.HostGSOSupported
 	for i := range d.bufs {
 		d.bufs[i] = newIovecBuffer(BufConfig, skipsVnetHdr)
 	}
-	d.mgr = newProcessorManager(opts, e)
-	d.mgr.start()
 
 	return d, nil
 }
@@ -296,7 +298,6 @@ func (d *recvMMsgDispatcher) release() {
 	for k := range d.msgHdrs {
 		d.msgHdrs[k].Msg.Iovlen = 0
 	}
-	d.mgr.close()
 }
 
 func (d *recvMMsgDispatcher) close() {
@@ -305,7 +306,7 @@ func (d *recvMMsgDispatcher) close() {
 
 // recvMMsgDispatch reads more than one packet at a time from the file
 // descriptor and dispatches it.
-func (d *recvMMsgDispatcher) dispatch() (bool, tcpip.Error) {
+func (d *recvMMsgDispatcher) dispatch(processors *processorManager) (bool, tcpip.Error) {
 	// Fill message headers.
 	for k := range d.msgHdrs {
 		if d.msgHdrs[k].Msg.Iovlen > 0 {
@@ -336,6 +337,13 @@ func (d *recvMMsgDispatcher) dispatch() (bool, tcpip.Error) {
 
 	for k := 0; k < nMsgs; k++ {
 		n := int(d.msgHdrs[k].Len)
+		if n == 0 && d.emptyIsEOF {
+			// A zero-length message indicates end of stream on a
+			// connection-oriented socket (such as SOCK_SEQPACKET). Deliver
+			// the packets received before it and stop.
+			processors.wakeReady()
+			return false, &tcpip.ErrClosedForReceive{}
+		}
 		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 			Payload: d.bufs[k].pullBuffer(n),
 		})
@@ -347,10 +355,10 @@ func (d *recvMMsgDispatcher) dispatch() (bool, tcpip.Error) {
 
 		if d.e.parseInboundHeader(pkt, addr) {
 			pkt.RXChecksumValidated = d.e.caps&stack.CapabilityRXChecksumOffload != 0
-			d.mgr.queuePacket(pkt, d.e.hdrSize > 0)
+			processors.queuePacket(pkt, d.e.hdrSize > 0)
 		}
 	}
-	d.mgr.wakeReady()
+	processors.wakeReady()
 
 	return true, nil
 }

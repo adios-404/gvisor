@@ -56,6 +56,39 @@ nogo_target = go_rule(
     },
 )
 
+def _nogo_objdump_impl(ctx):
+    # The Go SDK ships objdump as source only. Build it once here, rather than
+    # having each analysis build it on demand via "go tool objdump".
+    go_ctx = go_context(ctx)
+    out = ctx.actions.declare_file(ctx.label.name)
+    ctx.actions.run_shell(
+        inputs = go_ctx.runfiles,
+        outputs = [out],
+        command = """
+set -eu
+export GOCACHE="$PWD/$2.gocache"
+trap 'rm -rf "$GOCACHE"' EXIT
+"$1" build -trimpath -ldflags=-buildid= -o "$2" cmd/objdump
+""",
+        arguments = [go_ctx.go.path, out.path],
+        env = {
+            "CGO_ENABLED": "0",
+            "GO111MODULE": "off",
+            "GOENV": "off",
+            "GOTELEMETRY": "off",
+            "GOTOOLCHAIN": "local",
+        },
+        mnemonic = "GoObjdump",
+        progress_message = "Building objdump",
+        toolchain = None,
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+nogo_objdump = go_rule(
+    rule,
+    implementation = _nogo_objdump_impl,
+)
+
 # NogoStdlibInfo is the set of standard library facts.
 NogoStdlibInfo = provider(
     "information for nogo analysis (standard library facts)",
@@ -122,6 +155,10 @@ nogo_stdlib = go_rule(
             default = "//tools/nogo:nogo_tool",
             cfg = "exec",
         ),
+        "_objdump": attr.label(
+            default = "//tools/nogo:objdump_tool",
+            cfg = "exec",
+        ),
         "_target": attr.label(
             default = "//tools/nogo:target",
             cfg = "target",
@@ -174,13 +211,15 @@ def _nogo_config(ctx, args, deps, attr = None):
     nogo_target_info = ctx.attr._target[NogoTargetInfo]
     go_ctx = go_context(ctx, goos = nogo_target_info.goos, goarch = nogo_target_info.goarch, attr = attr)
     args.add_all(go_ctx.nogo_args)
+    objdump = ctx.files._objdump[0]
     args.add_all([
         "-go=%s" % go_ctx.go.path,
+        "-objdump=%s" % objdump.path,
         "-GOOS=%s" % go_ctx.goos,
         "-GOARCH=%s" % go_ctx.goarch,
         "-tags=%s" % (",".join(go_ctx.gotags)),
     ])
-    inputs = []
+    inputs = [objdump]
     raw_findings = []
     fact_sets = []
     for dep in deps:
@@ -267,8 +306,12 @@ def _nogo_aspect_impl(target, ctx):
     # since there is guaranteed to be no conflict. However for consistency,
     # we should not introduce new go_tool_library dependencies unless strictly
     # necessary.
+    if ctx.rule.kind == "go_cross_binary":
+        return [ctx.rule.attr.target[NogoInfo]]
+
     is_binary = ctx.rule.kind in ("go_binary", "go_non_executable_binary")
-    analyze_sources = is_binary or ctx.rule.kind in ("go_library", "go_tool_library", "go_test")
+    is_test = ctx.rule.kind in ("go_test", "_static_go_test")
+    analyze_sources = is_binary or is_test or ctx.rule.kind in ("go_library", "go_tool_library")
     if analyze_sources:
         srcs = ctx.rule.files.srcs
         deps = ctx.rule.attr.deps
@@ -320,7 +363,7 @@ def _nogo_aspect_impl(target, ctx):
         objfiles = (archive.file, archive.export_file)
         binaries = list(objfiles)
     else:
-        importpath = "test" if ctx.rule.kind == "go_test" else go_importpath(target)
+        importpath = "test" if is_test else go_importpath(target)
         binaries = target.files.to_list()
         compilation_outputs = binaries
         if hasattr(target.output_groups, "compilation_outputs"):
@@ -384,10 +427,15 @@ nogo_aspect = go_rule(
         "deps",
         "library",
         "embed",
+        "target",
     ],
     attrs = {
         "_nogo": attr.label(
             default = "//tools/nogo:nogo_tool",
+            cfg = "exec",
+        ),
+        "_objdump": attr.label(
+            default = "//tools/nogo:objdump_tool",
             cfg = "exec",
         ),
         "_target": attr.label(
@@ -494,7 +542,7 @@ def nogo_test(name, args = [], **kwargs):
     _nogo_test(
         name = name,
         args = nogo_test_args(args),
-        **kwargs
+        **kwargs,
     )
 
 def _nogo_aspect_tricorder_impl(target, _ctx):
@@ -513,49 +561,27 @@ nogo_aspect_tricorder = aspect(
 )
 
 def _nogo_facts_render_impl(ctx):
-    """Extract nogo facts."""
-
-    # Rendering dependency facts needs neither an import path nor an archive
-    # for the package containing the template.
+    facts = ctx.attr._nogo_stdlib[NogoStdlibInfo].facts
     args = ctx.actions.args()
-    go_ctx, inputs, _ = _nogo_package_config(ctx, args, ctx.attr.deps)
-
-    # Build the runner.
-    args.add_all([
-        "render",
-        "-template=%s" % ctx.files.template[0].path,
-        "-output=%s" % ctx.outputs.output.path,
-    ])
-    args.add_all(ctx.files.srcs)
+    args.add("render")
+    args.add("-stdlib-facts", facts)
+    args.add("-template", ctx.file.template)
+    args.add("-output", ctx.outputs.output)
     ctx.actions.run(
-        inputs = inputs + ctx.files.srcs + ctx.files.template,
+        inputs = [facts, ctx.file.template],
         outputs = [ctx.outputs.output],
-        tools = depset(go_ctx.runfiles.to_list() + ctx.files._nogo),
-        executable = ctx.files._nogo[0],
-        env = go_ctx.env,
-        mnemonic = "GoStaticAnalysis",
-        progress_message = "Generating %s" % ctx.label,
+        executable = ctx.executable._nogo,
+        mnemonic = "GoRuntimeTemplate",
         arguments = [args],
     )
 
-    # Return the output.
     return [DefaultInfo(files = depset([ctx.outputs.output]))]
 
-nogo_facts_render = go_rule(
-    rule,
+nogo_facts_render = rule(
     implementation = _nogo_facts_render_impl,
     attrs = {
-        "srcs": attr.label_list(
-            allow_files = True,
-            doc = "Source files to be processed.",
-            mandatory = True,
-        ),
-        "deps": attr.label_list(
-            aspects = [nogo_aspect],
-            doc = "Go dependencies to be analyzed.",
-        ),
         "template": attr.label(
-            allow_files = True,
+            allow_single_file = True,
             doc = "Template to be rendered for the output.",
             mandatory = True,
         ),
@@ -563,21 +589,14 @@ nogo_facts_render = go_rule(
             doc = "Output file to be rendered.",
             mandatory = True,
         ),
-        "format": attr.bool(
-            doc = "Whether to format output.",
-            default = False,
-        ),
         "_nogo": attr.label(
             default = "//tools/nogo:nogo_tool",
             cfg = "exec",
+            executable = True,
         ),
         # See _nogo_aspect, above.
         "_nogo_stdlib": attr.label(
             default = "//tools/nogo:stdlib",
-            cfg = "target",
-        ),
-        "_target": attr.label(
-            default = "//tools/nogo:target",
             cfg = "target",
         ),
     },

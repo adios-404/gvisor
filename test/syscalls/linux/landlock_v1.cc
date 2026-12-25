@@ -29,6 +29,8 @@
 #include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
@@ -578,6 +580,48 @@ TEST(LandlockV1Test, RenameNoReplaceOntoMissingStillRefusedWithExdev) {
   ASSERT_TRUE(WIFEXITED(status)) << "exit status " << status;
   EXPECT_THAT(WEXITSTATUS(status),
               ::testing::AnyOf(kExdev, kNoReplaceUnsupported));
+}
+
+// An ABI v1 domain refuses every link and rename between directories with
+// EXDEV. This check comes before the check of write permission on the parent
+// directories, so a link into or a rename out of a directory that the caller
+// cannot write also fails with EXDEV.
+TEST(LandlockV1Test, ReparentWithoutWritePermissionReportsExdevNotEacces) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+
+  const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string a = JoinPath(root.path(), "a");
+  const std::string b = JoinPath(root.path(), "b");
+  ASSERT_THAT(mkdir(a.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(b.c_str(), 0755), SyscallSucceeds());
+  const std::string file = JoinPath(a, "f");
+  ASSERT_NO_ERRNO(CreateWithContents(file, ""));
+  const std::string moved = JoinPath(b, "f");
+  struct Case {
+    const char* name;
+    std::string read_only_dir;
+    bool link;
+  };
+  const Case cases[] = {
+      {"LinkIntoReadOnlyDir", b, true},
+      {"RenameOutOfReadOnlyDir", a, false},
+      {"RenameIntoReadOnlyDir", b, false},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    ASSERT_THAT(chmod(c.read_only_dir.c_str(), 0555), SyscallSucceeds());
+    auto restore = Cleanup([&] { chmod(c.read_only_dir.c_str(), 0755); });
+    int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+      TEST_CHECK_NO_ERRNO(SetCapability(CAP_DAC_OVERRIDE, false));
+      TEST_CHECK_NO_ERRNO(SetCapability(CAP_DAC_READ_SEARCH, false));
+      ApplyFsPolicyDenyingAll(LANDLOCK_ACCESS_FS_READ_FILE);
+      const int rc = c.link ? link(file.c_str(), moved.c_str())
+                            : rename(file.c_str(), moved.c_str());
+      _exit(rc == 0 ? 0 : errno);
+    }));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == EXDEV)
+        << "exit status " << status;
+  }
 }
 
 TEST(LandlockV1Test, RenameOverNonEmptyDirReportsEaccesNotEnotempty) {
@@ -1621,6 +1665,58 @@ TEST(LandlockV1Test, TiocgptpeerChecksOpenRightsUnlessOPath) {
   status = ASSERT_NO_ERRNO_AND_VALUE(peer(O_PATH));
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kAllowed)
       << "O_PATH: exit status " << status;
+}
+
+#ifndef SYS_mount_setattr
+#define SYS_mount_setattr 442
+#endif
+#ifndef MOUNT_ATTR_RDONLY
+#define MOUNT_ATTR_RDONLY 0x00000001
+#endif
+
+TEST(LandlockV1Test, MountSetattrAllowedWhenDomainActive) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string mount_point = dir.path();
+
+  // A domain refuses to make the mount read-only with mount(2), but
+  // mount_setattr(2) can make it read-only and then writable again.
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    TEST_PCHECK(unshare(CLONE_NEWNS) == 0);
+    TEST_PCHECK(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) ==
+                0);
+    TEST_PCHECK(mount("tmpfs", mount_point.c_str(), "tmpfs", 0, nullptr) == 0);
+
+    EnforceOrDie(CreateRuleset(LANDLOCK_ACCESS_FS_MAKE_DIR));
+
+    TEST_CHECK_ERRNO(mount(nullptr, mount_point.c_str(), nullptr,
+                           MS_REMOUNT | MS_BIND | MS_RDONLY, nullptr),
+                     EPERM);
+    struct statfs st;
+    TEST_PCHECK(statfs(mount_point.c_str(), &st) == 0);
+    TEST_CHECK((st.f_flags & ST_RDONLY) == 0);
+
+    struct {
+      uint64_t attr_set;
+      uint64_t attr_clr;
+      uint64_t propagation;
+      uint64_t userns_fd;
+    } attr = {MOUNT_ATTR_RDONLY, 0, 0, 0};
+    TEST_CHECK_SUCCESS(syscall(SYS_mount_setattr, AT_FDCWD, mount_point.c_str(),
+                               0, &attr, sizeof(attr)));
+    TEST_PCHECK(statfs(mount_point.c_str(), &st) == 0);
+    TEST_CHECK((st.f_flags & ST_RDONLY) != 0);
+
+    attr = {0, MOUNT_ATTR_RDONLY, 0, 0};
+    TEST_CHECK_SUCCESS(syscall(SYS_mount_setattr, AT_FDCWD, mount_point.c_str(),
+                               0, &attr, sizeof(attr)));
+    TEST_PCHECK(statfs(mount_point.c_str(), &st) == 0);
+    TEST_CHECK((st.f_flags & ST_RDONLY) == 0);
+  }));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << "exit status " << status;
 }
 
 #ifndef SYS_fsopen

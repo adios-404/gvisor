@@ -16,7 +16,9 @@ package tun
 
 import (
 	"fmt"
+	"io"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -160,6 +162,12 @@ func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string,
 					// Race detected: NIC got deleted in between.
 					continue
 				}
+				// As in Linux, a TUN device cannot be attached as a TAP
+				// device and vice versa.
+				if endpoint.isTap != flags.TAP {
+					endpoint.DecRef(ctx)
+					return nil, linuxerr.EINVAL
+				}
 				return endpoint, nil
 			}
 		}
@@ -196,7 +204,7 @@ func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string,
 				// Race detected: A NIC has been created in between.
 				continue
 			}
-			return nil, linuxerr.EEXIST
+			return nil, linuxerr.EBUSY
 		default:
 			endpoint.DecRef(ctx)
 			return nil, linuxerr.EINVAL
@@ -204,12 +212,15 @@ func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string,
 	}
 }
 
-// MTU returns the tun endpoint MTU (maximum transmission unit).
+// MaxWriteSize returns the maximum write length in bytes for d: the endpoint
+// MTU plus any packet information and Ethernet headers that the device flags
+// require.
 //
 // +checklocksexclude:d.mu
-func (d *Device) MTU() (uint32, error) {
+func (d *Device) MaxWriteSize() (int64, error) {
 	d.mu.RLock()
 	endpoint := d.endpoint
+	flags := d.flags
 	d.mu.RUnlock()
 	if endpoint == nil {
 		return 0, linuxerr.EBADFD
@@ -217,7 +228,14 @@ func (d *Device) MTU() (uint32, error) {
 	if !endpoint.IsAttached() {
 		return 0, linuxerr.EIO
 	}
-	return endpoint.MTU(), nil
+	size := int64(endpoint.MTU())
+	if !flags.NoPacketInfo {
+		size += PacketInfoHeaderSize
+	}
+	if flags.TAP {
+		size += header.EthernetMinimumSize
+	}
+	return size, nil
 }
 
 // Write takes ownership of data and injects one inbound packet into the network
@@ -296,38 +314,49 @@ func (d *Device) Write(data buffer.Buffer) (int64, error) {
 	return dataLen, nil
 }
 
-// Read reads one outgoing packet from the network interface. The caller owns
-// the returned buffer.
+// Read copies one outgoing packet to a destination of the given size.
 //
 // +checklocksexclude:d.mu
-func (d *Device) Read() (buffer.Buffer, error) {
+func (d *Device) Read(dst io.Writer, size int64) (int64, error) {
 	d.mu.RLock()
 	endpoint := d.endpoint
 	noPacketInfo := d.flags.NoPacketInfo
 	d.mu.RUnlock()
 	if endpoint == nil {
-		return buffer.Buffer{}, linuxerr.EBADFD
+		return 0, linuxerr.EBADFD
 	}
-
+	if size == 0 {
+		return 0, nil
+	}
 	pkt := endpoint.Read()
 	if pkt == nil {
-		return buffer.Buffer{}, linuxerr.ErrWouldBlock
+		return 0, linuxerr.ErrWouldBlock
 	}
-	data := pkt.ToBuffer()
+	if !noPacketInfo && size < PacketInfoHeaderSize {
+		pkt.DecRef()
+		return 0, linuxerr.EINVAL
+	}
 	protocol := pkt.NetworkProtocolNumber
+	data := pkt.ToBuffer()
 	pkt.DecRef()
+	defer data.Release()
 
-	// Packet information.
 	if !noPacketInfo {
+		fields := PacketInfoFields{Protocol: protocol}
+		if size < PacketInfoHeaderSize+data.Size() {
+			fields.Flags = linux.TUN_PKT_STRIP
+		}
 		view := buffer.NewViewSize(PacketInfoHeaderSize)
-		hdr := PacketInfoHeader(view.AsSlice())
-		hdr.Encode(&PacketInfoFields{
-			Protocol: protocol,
-		})
+		PacketInfoHeader(view.AsSlice()).Encode(&fields)
 		data.Prepend(view)
 	}
-
-	return data, nil
+	n, err := data.ReadToWriter(dst, size)
+	// The packet information header must be copied in full. A short copy
+	// after the header can still report the number of bytes transferred.
+	if !noPacketInfo && n < PacketInfoHeaderSize {
+		return 0, linuxerr.EFAULT
+	}
+	return n, err
 }
 
 // Name returns the name of the attached network interface. Empty string if

@@ -33,6 +33,7 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/util/file_descriptor.h"
@@ -90,6 +91,57 @@ TEST(TcpConnectTest, RefusalIsReportedOnce) {
     ASSERT_THAT(getsockopt(client.get(), SOL_SOCKET, SO_ERROR, &err, &size),
                 SyscallSucceeds());
     EXPECT_EQ(err, 0) << strerror(err);
+  }
+}
+
+TEST(TcpConnectTest, RefusalPreservesOnlyRequestedSourcePort) {
+  sockaddr_in server_addr = {};
+  server_addr.sin_family = AF_INET;
+  server_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  auto server = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  socklen_t n = sizeof(server_addr);
+  ASSERT_THAT(bind(server.get(), AsSockAddr(&server_addr), n),
+              SyscallSucceeds());
+  ASSERT_THAT(getsockname(server.get(), AsSockAddr(&server_addr), &n),
+              SyscallSucceeds());
+  for (bool wildcard : {true, false}) {
+    for (bool fixed : {true, false}) {
+      SCOPED_TRACE(wildcard);
+      SCOPED_TRACE(fixed);
+      sockaddr_in local = {};
+      local.sin_family = AF_INET;
+      local.sin_addr.s_addr = htonl(wildcard ? INADDR_ANY : INADDR_LOOPBACK);
+      if (fixed) {
+        auto port = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+        ASSERT_THAT(bind(port.get(), AsSockAddr(&local), sizeof(local)),
+                    SyscallSucceeds());
+        ASSERT_THAT(getsockname(port.get(), AsSockAddr(&local), &n),
+                    SyscallSucceeds());
+      }
+      {
+        auto client =
+            ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+        ASSERT_THAT(bind(client.get(), AsSockAddr(&local), sizeof(local)),
+                    SyscallSucceeds());
+        ASSERT_THAT(getsockname(client.get(), AsSockAddr(&local), &n),
+                    SyscallSucceeds());
+        ASSERT_THAT(RetryEINTR(connect)(client.get(), AsSockAddr(&server_addr),
+                                        sizeof(server_addr)),
+                    SyscallFailsWithErrno(ECONNREFUSED));
+        auto contender =
+            ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+        if (fixed) {
+          EXPECT_THAT(bind(contender.get(), AsSockAddr(&local), sizeof(local)),
+                      SyscallFailsWithErrno(EADDRINUSE));
+        } else {
+          EXPECT_THAT(bind(contender.get(), AsSockAddr(&local), sizeof(local)),
+                      SyscallSucceeds());
+        }
+      }
+      auto after = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+      EXPECT_THAT(bind(after.get(), AsSockAddr(&local), sizeof(local)),
+                  SyscallSucceeds());
+    }
   }
 }
 
@@ -812,6 +864,64 @@ TEST_P(TCPSocketPairTest, MsgTruncMsgPeek) {
               SyscallSucceedsWithValue(sizeof(sent_data)));
 
   EXPECT_EQ(0, memcmp(received_data2, sent_data, sizeof(sent_data)));
+}
+
+// SO_PEEK_OFF is either rejected with EOPNOTSUPP (Linux before 6.10, or 6.12
+// for IPv6) or makes MSG_PEEK read from the peek offset and move it (later
+// Linux). Applications like pasta trust a successful setsockopt, so accepting
+// the option without honoring it corrupts the data they forward.
+TEST_P(TCPSocketPairTest, PeekOffRejectedOrHonored) {
+  // Hostinet ignores SO_PEEK_OFF instead of forwarding it to the host or
+  // failing.
+  SKIP_IF(IsRunningWithHostinet());
+
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+
+  constexpr char kData[] = "0123456789";
+  constexpr int kDataLen = sizeof(kData) - 1;
+  ASSERT_THAT(RetryEINTR(send)(sockets->first_fd(), kData, kDataLen, 0),
+              SyscallSucceedsWithValue(kDataLen));
+
+  int off = 0;
+  EXPECT_THAT(setsockopt(sockets->second_fd(), SOL_SOCKET, SO_PEEK_OFF, &off,
+                         sizeof(off) - 1),
+              SyscallFailsWithErrno(EINVAL));
+
+  int ret = setsockopt(sockets->second_fd(), SOL_SOCKET, SO_PEEK_OFF, &off,
+                       sizeof(off));
+  const int err = errno;
+  int get = -1;
+  socklen_t get_len = sizeof(get);
+  if (ret != 0) {
+    EXPECT_EQ(ret, -1);
+    EXPECT_EQ(err, EOPNOTSUPP);
+    EXPECT_THAT(getsockopt(sockets->second_fd(), SOL_SOCKET, SO_PEEK_OFF, &get,
+                           &get_len),
+                SyscallFailsWithErrno(EOPNOTSUPP));
+    return;
+  }
+
+  char buf[4] = {};
+  ASSERT_THAT(RetryEINTR(recv)(sockets->second_fd(), buf, 4, MSG_PEEK),
+              SyscallSucceedsWithValue(4));
+  EXPECT_EQ(absl::string_view(buf, 4), "0123");
+  ASSERT_THAT(RetryEINTR(recv)(sockets->second_fd(), buf, 4, MSG_PEEK),
+              SyscallSucceedsWithValue(4));
+  EXPECT_EQ(absl::string_view(buf, 4), "4567");
+  ASSERT_THAT(
+      getsockopt(sockets->second_fd(), SOL_SOCKET, SO_PEEK_OFF, &get, &get_len),
+      SyscallSucceeds());
+  EXPECT_EQ(get, 8);
+
+  // A normal read consumes data from the start of the queue and moves the
+  // peek offset back by the same amount.
+  ASSERT_THAT(RetryEINTR(recv)(sockets->second_fd(), buf, 3, 0),
+              SyscallSucceedsWithValue(3));
+  EXPECT_EQ(absl::string_view(buf, 3), "012");
+  ASSERT_THAT(
+      getsockopt(sockets->second_fd(), SOL_SOCKET, SO_PEEK_OFF, &get, &get_len),
+      SyscallSucceeds());
+  EXPECT_EQ(get, 5);
 }
 
 TEST_P(TCPSocketPairTest, SetCongestionControlSucceedsForSupported) {

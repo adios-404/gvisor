@@ -1,87 +1,85 @@
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load("//tools:arch.bzl", "arch_genrule", "select_arch")
-load("//tools:defs.bzl", "cc_flags_supplier", "cc_toolchain", "go_library")
-load("build.bzl", "cc_pie_obj")
+load("//tools:defs.bzl", "freestanding_cc_binary", "go_library")
 
 package(
     default_applicable_licenses = ["//:license"],
     licenses = ["notice"],
 )
 
-cc_flags_supplier(
-    name = "no_pie_cc_flags",
-    features = ["-pie"],
-)
-
-cc_pie_obj(
-    name = "sighandler",
+# The stub runs inside a sandboxed process without a C runtime. The
+# position-independent code and data must fit the layout in pie.lds.S.
+freestanding_cc_binary(
+    name = "sighandler_object",
     srcs = select_arch(
         amd64 = [
+            "sigrestorer_amd64.S",
             "sighandler_amd64.c",
+            "syshandler_amd64.S",
             "sysmsg_offsets_amd64.h",
         ],
-        arm64 = ["sighandler_arm64.c"],
+        arm64 = [
+            "sigrestorer_arm64.S",
+            "sighandler_arm64.c",
+            "syshandler_arm64.S",
+        ],
     ) + [
-        "atomic.h",
-        "sysmsg.h",
-        "sysmsg_offsets.h",
-    ],
-    outs = ["sighandler.o"],
-)
-
-cc_pie_obj(
-    name = "sysmsg_lib",
-    srcs = [
         "atomic.h",
         "sysmsg.h",
         "sysmsg_lib.c",
         "sysmsg_offsets.h",
     ],
-    outs = ["sysmsg_lib.o"],
-)
-
-cc_pie_obj(
-    name = "sysrestorer",
-    srcs = select_arch(
-        amd64 = ["sigrestorer_amd64.S"],
-        arm64 = ["sigrestorer_arm64.S"],
-    ),
-    outs = ["sysrestorer.o"],
-)
-
-cc_pie_obj(
-    name = "syshandler",
-    srcs = select_arch(
+    out = "sighandler.built-in.bin.o",
+    additional_linker_inputs = ["pie.lds.S"],
+    copts = [
+        "-Wall",
+        "-Werror",
+        "-Wno-unused-command-line-argument",
+        "-fpie",
+        "-fno-builtin",
+        "-ffreestanding",
+        "-mgeneral-regs-only",
+        "-Wa,--noexecstack",
+        "-fno-asynchronous-unwind-tables",
+        "-fno-sanitize=all",
+        "-fno-stack-protector",
+    ] + select_arch(
         amd64 = [
-            "syshandler_amd64.S",
-            "sysmsg_offsets_amd64.h",
+            "-O2",
+            # The stub does not provide stack unwinding.
+            "-fomit-frame-pointer",
         ],
-        arm64 = ["syshandler_arm64.S"],
-    ) + [
-        "sysmsg_offsets.h",
+        arm64 = [
+            # Keep the existing ARM64 code generation. Changing the level
+            # changes the signal stub and needs separate performance testing.
+            "-O1",
+            "-mno-outline-atomics",
+        ],
+    ),
+    features = [
+        "-cfi",  # Clang CFI requires LTO, which the stub disables.
+        # The x86 medium code model can place globals in .lbss, outside
+        # the .crblob section that the Sentry maps.
+        "-mcmodel_medium",
+        # Header parsing would compile these C headers as C++.
+        "-parse_headers",
+        "-thin_lto",
     ],
-    outs = ["syshandler.o"],
-)
-
-genrule(
-    name = "sighandler_object",
-    srcs = [
-        "pie.lds.S",
-        ":sighandler",
-        ":syshandler",
-        ":sysrestorer",
-        ":sysmsg_lib",
+    # The stub uses libc's signal and ucontext types for the kernel signal frame.
+    libc_headers = True,
+    link_extra_lib = None,
+    linkopts = [
+        "-nostdlib",
+        "-pie",
+        "-Wl,--build-id=none",
+        # Go uses __export_ symbols that the stub itself need not reference.
+        "-Wl,--no-gc-sections",
+        "-Wl,-z,noexecstack",
+        "-Wl,-T,$(execpath pie.lds.S)",
+        # This stub has no _start, and its ELF entry point is unused.
+        "-Wl,-e,0",
     ],
-    outs = ["sighandler.built-in.bin.o"],
-    cmd = "$(LD) " +
-          "-pie -z noexecstack -T $(location pie.lds.S) " +
-          "$(location :sysrestorer) $(location :sighandler) " +
-          "$(location :syshandler) $(location :sysmsg_lib) " +
-          "-o $@",
-    features = ["-pie"],
-    toolchains = [
-        cc_toolchain,
-    ],
+    visibility = ["//visibility:private"],
 )
 
 run_binary(
@@ -92,7 +90,7 @@ run_binary(
         "sighandler.go.arch",
     ],
     args = [
-        "$(location :sighandler_object)",
+        "$(execpath :sighandler_object)",
         "$(RULEDIR)/sighandler.built-in.bin",
         "$(RULEDIR)/sighandler.go.arch",
     ],
