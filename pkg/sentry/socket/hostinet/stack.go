@@ -466,6 +466,11 @@ func (s *Stack) RouteTable() []inet.Route {
 	return append([]inet.Route(nil), routes...)
 }
 
+// MulticastGroups implements inet.Stack.MulticastGroups.
+func (*Stack) MulticastGroups(int) map[int32][]inet.MulticastGroup {
+	return nil
+}
+
 // NewRoute implements inet.Stack.NewRoute.
 func (*Stack) NewRoute(ctx context.Context, msg *nlmsg.Message) *syserr.Error {
 	if err := doRouteRequest(linux.RTM_NEWROUTE, msg); err != nil {
@@ -524,6 +529,9 @@ func (*Stack) CleanupEndpoints() []stack.TransportEndpoint { return nil }
 
 // RestoreCleanupEndpoints implements inet.Stack.RestoreCleanupEndpoints.
 func (*Stack) RestoreCleanupEndpoints([]stack.TransportEndpoint) {}
+
+// Forwarding implements inet.Stack.Forwarding.
+func (*Stack) Forwarding(tcpip.NetworkProtocolNumber) bool { return false }
 
 // SetForwarding implements inet.Stack.SetForwarding.
 func (*Stack) SetForwarding(tcpip.NetworkProtocolNumber, bool) error {

@@ -16,7 +16,6 @@ filegroup(
         "//images/benchmarks:sources",
         "//images/benchmarks/bun-spawn:sources",
         "//images/benchmarks/profile-helper:sources",
-        "//images/compatibility:sources",
         "//images/gpu/ollama/client:sources",
     ],
 )
@@ -94,4 +93,13 @@ image_outputs(
     name = "benchmark_alpine",
     image = ":alpine_base",
     image_name = "benchmarks/alpine",
+)
+
+image_outputs(
+    name = "ubi10_init",
+    image = select({
+        "@platforms//cpu:aarch64": "@test_ubi10_init_arm64",
+        "@platforms//cpu:x86_64": "@test_ubi10_init_amd64",
+    }),
+    image_name = "ubi10-init",
 )

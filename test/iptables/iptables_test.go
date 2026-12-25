@@ -19,13 +19,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"slices"
 	"sync"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/test/dockerutil"
-	"gvisor.dev/gvisor/test/netutils"
 	"gvisor.dev/gvisor/test/netutils/container"
 )
 
@@ -108,7 +106,14 @@ func skipIfNFTMode(test TestCase, ipv6 bool) (reason string, skip bool) {
 		"FilterOutputInvertGIDOwner",
 		"FilterOutputInvertUIDOwner",
 		"FilterOutputInvertUIDAndGIDOwner",
-		"FilterOutputOwnerNilAccept":
+		"FilterOutputOwnerNilAccept",
+		"FilterOutputSocketOwner",
+		"FilterOutputInvertSocketOwner",
+		"FilterOutputInvertSocketOwnerRST",
+		"FilterOutputSocketOwnerSave",
+		"FilterInputOwnerReject",
+		"NATPostSNATTCPOwner",
+		"NATPostSNATTCPOwnerNoMatch":
 
 		return "owner match is not supported in nftables compat yet", true
 
@@ -328,6 +333,30 @@ func TestFilterOutputOwnerNilAccept(t *testing.T) {
 	singleTest(t, &FilterOutputOwnerNilAccept{})
 }
 
+func TestFilterOutputSocketOwner(t *testing.T) {
+	singleTest(t, &FilterOutputSocketOwner{})
+}
+
+func TestFilterOutputInvertSocketOwner(t *testing.T) {
+	singleTest(t, &FilterOutputInvertSocketOwner{})
+}
+
+// TestFilterOutputInvertSocketOwnerRST runs only over IPv4. Linux sends an
+// IPv6 RST for a closed port without a socket.
+func TestFilterOutputInvertSocketOwnerRST(t *testing.T) {
+	test := &FilterOutputInvertSocketOwnerRST{}
+	t.Run("IPv4", func(t *testing.T) {
+		if reason, skip := skipIfNFTMode(test, false); isNFTMode() && skip {
+			t.Skip(reason)
+		}
+		iptablesTest(t, test, false)
+	})
+}
+
+func TestFilterOutputSocketOwnerSave(t *testing.T) {
+	singleTest(t, &FilterOutputSocketOwnerSave{})
+}
+
 func TestFilterOutputInterfaceAccept(t *testing.T) {
 	singleTest(t, &FilterOutputInterfaceAccept{})
 }
@@ -515,31 +544,6 @@ func TestFilterInputInvertDportDrop(t *testing.T) {
 	singleTest(t, &FilterInputInvertDportDrop{})
 }
 
-func TestFilterAddrs(t *testing.T) {
-	tcs := []struct {
-		ipv6  bool
-		addrs []string
-		want  []string
-	}{
-		{
-			ipv6:  false,
-			addrs: []string{"192.168.0.1", "192.168.0.2/24", "::1", "::2/128"},
-			want:  []string{"192.168.0.1", "192.168.0.2"},
-		},
-		{
-			ipv6:  true,
-			addrs: []string{"192.168.0.1", "192.168.0.2/24", "::1", "::2/128"},
-			want:  []string{"::1", "::2"},
-		},
-	}
-
-	for _, tc := range tcs {
-		if got := netutils.FilterAddrs(tc.addrs, tc.ipv6); !slices.Equal(got, tc.want) {
-			t.Errorf("%v with IPv6 %t: got %v, but wanted %v", tc.addrs, tc.ipv6, got, tc.want)
-		}
-	}
-}
-
 func TestNATPreOriginalDst(t *testing.T) {
 	singleTest(t, &NATPreOriginalDst{})
 }
@@ -570,6 +574,14 @@ func TestNATPostSNATTCP(t *testing.T) {
 
 func TestNATPostSNATTCPWithPort(t *testing.T) {
 	singleTest(t, &NATPostSNATTCP{withPort: true})
+}
+
+func TestNATPostSNATTCPOwner(t *testing.T) {
+	singleTest(t, &NATPostSNATTCPOwner{})
+}
+
+func TestNATPostSNATTCPOwnerNoMatch(t *testing.T) {
+	singleTest(t, &NATPostSNATTCPOwner{noMatch: true})
 }
 
 func TestFilterInputDropAllSrcPorts(t *testing.T) {
@@ -609,6 +621,10 @@ func TestFilterInputRejectTCPResetUnmatched(t *testing.T) {
 
 func TestFilterInputCommentMatch(t *testing.T) {
 	singleTest(t, &FilterInputCommentMatch{})
+}
+
+func TestFilterInputOwnerReject(t *testing.T) {
+	singleTest(t, &FilterInputOwnerReject{})
 }
 
 func TestNATPostMasqueradeUDP(t *testing.T) {

@@ -103,7 +103,6 @@ go_library(
         "//pkg/hosttid",
         "//pkg/log",
         "//pkg/metric",
-        "//pkg/pinring",
         "//pkg/ring0",
         "//pkg/ring0/pagetables",
         "//pkg/seccomp",
@@ -180,8 +179,8 @@ go_test(
         "vdso_test.go",
     ],
     args = [
-        "--objcopy=$(location {})".format(cc_objcopy),
-        "--objdump=$(location {})".format(cc_objdump),
+        "--objcopy=$(rootpath {})".format(cc_objcopy),
+        "--objdump=$(rootpath {})".format(cc_objdump),
     ],
     data = [
         cc_objcopy,

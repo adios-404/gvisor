@@ -25,15 +25,17 @@ env:
 priority: ${PRIORITY:-0}
 
 steps:
-  - <<: *common
+  - retry: *retry_settings
     <<: *source_test
     label: ":fire: Smoke tests (AMD64)"
+    timeout_in_minutes: 25
     command: make smoke-tests
-  - <<: *common
+  - retry: *retry_settings
     <<: *source_test
     env:
       GLIBC_TUNABLES: glibc.pthread.rseq=0
     label: ":fire: Smoke race tests"
+    timeout_in_minutes: 40
     command: make smoke-race-tests
   - <<: *common
     <<: *source_test
@@ -41,14 +43,12 @@ steps:
     command: make lint-cc
 
   # Basic unit tests.
-  - <<: *common
-    <<: *source_test
+  - <<: [*common, *source_test]
     label: ":golang: Nogo tests"
     command: make nogo-tests
-  - <<: *common
-    <<: *source_test
+  - <<: [*common, *source_test]
     label: ":test_tube: Unit tests (cgroupv2)"
-    command: make unit-tests
+    command: make unit-tests BAZEL_OPTIONS+=--build_tests_only
   - <<: *common
     <<: *docker
     # This variant is not really a source test, but we annotate it as such to

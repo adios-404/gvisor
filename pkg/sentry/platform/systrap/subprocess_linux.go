@@ -27,6 +27,7 @@ import (
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/stubfilter"
+	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/sysmsg"
 )
 
 // createStub creates a fresh stub processes.
@@ -40,7 +41,7 @@ func createStub() (*thread, error) {
 	// transitively) will be killed as well. It's simply not possible to
 	// safely handle a single stub getting killed: the exact state of
 	// execution is unknown and not recoverable.
-	t, err := attachedThread(unix.CLONE_FILES | uintptr(unix.SIGCHLD))
+	t, err := attachedThread(unix.CLONE_FILES|uintptr(unix.SIGCHLD), &archState)
 	if err != nil {
 		return nil, err
 	}
@@ -57,9 +58,9 @@ func createStub() (*thread, error) {
 // attachedThread returns a new attached thread.
 //
 // Precondition: the runtime OS thread must be locked.
-func attachedThread(flags uintptr) (*thread, error) {
+func attachedThread(flags uintptr, state *sysmsg.ArchState) (*thread, error) {
 	vars := stubfilter.StubProcessVars(stubLayout())
-	return forkStub(flags, renderStubFilter(stubfilter.StubProcessName, vars))
+	return forkStub(flags, renderStubFilter(stubProcessFilterName(state), vars))
 }
 
 // In the child, this function must not acquire any locks, because they might
@@ -72,13 +73,18 @@ func forkStub(flags uintptr, instrs []bpf.Instruction) (*thread, error) {
 	// Declare all variables up front in order to ensure that there's no
 	// need for allocations between beforeFork & afterFork.
 	var (
-		pid   uintptr
-		ppid  uintptr
-		errno unix.Errno
+		pid             uintptr
+		ppid            uintptr
+		errno           unix.Errno
+		disableDumpable bool
 	)
 
 	// Remember the current ppid for the pdeathsig race.
 	ppid, _ = hostsyscall.RawSyscall(unix.SYS_GETPID, 0, 0, 0)
+
+	// Only mark non-dumpable when we have CAP_SYS_PTRACE, otherwise
+	// Linux will reject PTRACE_ATTACH (e.g. in unit tests).
+	disableDumpable = hasCapSysPtrace()
 
 	// Among other things, beforeFork masks all signals.
 	beforeFork()
@@ -145,6 +151,11 @@ func forkStub(flags uintptr, instrs []bpf.Instruction) (*thread, error) {
 	enableCpuidFault()
 	if errno := dropAllCapsInChild(); errno != 0 {
 		hostsyscall.RawSyscall(unix.SYS_EXIT, uintptr(errno), 0, 0)
+	}
+	if disableDumpable {
+		if errno := disableDumpableInChild(); errno != 0 {
+			hostsyscall.RawSyscall(unix.SYS_EXIT, uintptr(errno), 0, 0)
+		}
 	}
 
 	// Set an aggressive BPF filter for the stub and all its children. See

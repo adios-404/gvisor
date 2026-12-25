@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
@@ -52,7 +53,7 @@ func newRACKTestContext(clock tcpip.Clock, resolution time.Duration) *rackTestCo
 		scoreboard: NewSACKScoreboard(1, 0),
 	}
 	ctx.snd.writeList.set = make(map[*segment]struct{})
-	ctx.snd.reorderTimer.init(clock, func() {})
+	ctx.snd.reorderTimer = newTestTimer(clock, func() {})
 	ctx.snd.rc.init(&ctx.snd, 0)
 	return ctx
 }
@@ -77,6 +78,60 @@ func (ctx *rackTestContext) cleanup() {
 	ctx.snd.reorderTimer.cleanup()
 	for _, seg := range ctx.segs {
 		seg.DecRef()
+	}
+}
+
+func TestEifelDSACKHistory(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		recovery tcpip.TCPRecovery
+	}{
+		{"SACK", 0},
+		{"RACK", tcpip.TCPRACKLossDetection},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			st := stack.New(stack.Options{Clock: clock})
+			defer st.Close()
+
+			// Both senders share a stack and receive the same ACK, which covers
+			// all outstanding data and echoes the original transmission. The
+			// order matters: the first connection adds a duplicate segment to
+			// the statistics of the stack, which must not affect the second.
+			for _, conn := range []struct {
+				name          string
+				peerSentDSACK bool
+			}{
+				{"PeerSentDSACK", true},
+				{"PeerSentNoDSACK", false},
+			} {
+				t.Run(conn.name, func(t *testing.T) {
+					ep := &Endpoint{stack: st, tcpRecovery: test.recovery}
+					ep.mu.Lock()
+					defer ep.mu.Unlock()
+					ep.SACKPermitted = true
+					ep.SendTSOk = true
+					ep.keepalive.timer = newTestTimer(clock, func() {})
+					s := sender{ep: ep}
+					s.SndUna, s.SndNxt = 2, 2
+					s.MaxPayloadSize = 1
+					s.rc.init(&s, 0)
+					if conn.peerSentDSACK {
+						ack := newOutgoingSegment(stack.TransportEndpointID{}, clock, buffer.Buffer{}, 0)
+						defer ack.DecRef()
+						ack.flags, ack.ackNumber = header.TCPFlagAck, s.SndUna
+						ack.parsedOptions = header.TCPOptions{TS: true, SACKBlocks: []header.SACKBlock{{Start: 1, End: 2}}}
+						s.handleRcvdSegment(ack)
+					}
+					s.state = tcpip.RTORecovery
+					s.retransmitTS = 20
+					s.detectSpuriousRecovery(false /* hasDSACK */, 10 /* tsEchoReply */)
+					if got, want := s.spuriousRecovery, conn.peerSentDSACK; got != want {
+						t.Errorf("got spuriousRecovery = %t, want %t", got, want)
+					}
+				})
+			}
+		})
 	}
 }
 
@@ -116,7 +171,7 @@ func TestRACKQuantizedClockPreventsPrematureLossAndSchedulesRecheck(t *testing.T
 
 	var timerFired bool
 	ctx.snd.reorderTimer.cleanup()
-	ctx.snd.reorderTimer.init(clock, func() { timerFired = true })
+	ctx.snd.reorderTimer = newTestTimer(clock, func() { timerFired = true })
 	if got := ctx.snd.rc.detectLoss(ack.rcvdTime); got != 0 {
 		t.Fatalf("detectLoss at ACK got %d losses, want 0", got)
 	}
@@ -147,6 +202,9 @@ func TestRACKQuantizedClockPreventsPrematureLossAndSchedulesRecheck(t *testing.T
 	ctx.snd.FastRecovery.Active = true
 	ctx.snd.SndNxt = 1
 	ctx.snd.SndCwnd = 0
+	if !ctx.snd.reorderTimer.consumeClockWake() {
+		t.Fatal("clock wake did not expire the reordering timer")
+	}
 	if err := ctx.snd.rc.reorderTimerExpired(); err != nil {
 		t.Fatalf("reorderTimerExpired failed: %v", err)
 	}
@@ -229,7 +287,7 @@ func TestRACKReorderTimerDeclaresLossOnFirstExpiry(t *testing.T) {
 
 	var timerFired bool
 	ctx.snd.reorderTimer.cleanup()
-	ctx.snd.reorderTimer.init(clock, func() { timerFired = true })
+	ctx.snd.reorderTimer = newTestTimer(clock, func() { timerFired = true })
 
 	// detectLoss must not declare loss while the uncertainty boundary has
 	// not elapsed, and must arm the timer through that boundary so that the
@@ -255,6 +313,9 @@ func TestRACKReorderTimerDeclaresLossOnFirstExpiry(t *testing.T) {
 	ctx.snd.FastRecovery.Active = true
 	ctx.snd.SndNxt = 1
 	ctx.snd.SndCwnd = 0
+	if !ctx.snd.reorderTimer.consumeClockWake() {
+		t.Fatal("clock wake did not expire the reordering timer")
+	}
 	if err := ctx.snd.rc.reorderTimerExpired(); err != nil {
 		t.Fatalf("reorderTimerExpired failed: %v", err)
 	}
@@ -530,13 +591,13 @@ func TestRACKPTODuration(t *testing.T) {
 			ctx.snd.rtt.TCPRTTState.SRTT = test.srtt
 			ctx.snd.rtt.Unlock()
 			var expirations int
-			ctx.snd.probeTimer.init(clock, func() {
-				if ctx.snd.probeTimer.checkExpiration() {
+			ctx.snd.probeTimer = newTestTimer(clock, func() {
+				if ctx.snd.probeTimer.consumeClockWake() {
 					expirations++
 				}
 			})
 			defer ctx.snd.probeTimer.cleanup()
-			ctx.snd.resendTimer.init(clock, func() {})
+			ctx.snd.resendTimer = newTestTimer(clock, func() {})
 			defer ctx.snd.resendTimer.cleanup()
 			if test.rto != 0 {
 				// Some of the RTO has already elapsed. Bound the PTO by the

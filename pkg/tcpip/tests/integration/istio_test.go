@@ -15,6 +15,7 @@
 package istio_test
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -24,7 +25,6 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
-	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -35,7 +35,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/link/sniffer"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 )
 
@@ -106,10 +105,10 @@ const (
 )
 
 var (
-	localIPv4Addr1   = testutil.MustParse4("10.0.0.1")
-	localIPv4Addr2   = testutil.MustParse4("10.0.0.2")
-	loopbackIPv4Addr = testutil.MustParse4("127.0.0.1")
-	remoteIPv4Addr1  = testutil.MustParse4("10.0.0.3")
+	localIPv4Addr1   = netip.AddrFrom4([4]byte{10, 0, 0, 1})
+	localIPv4Addr2   = netip.AddrFrom4([4]byte{10, 0, 0, 2})
+	loopbackIPv4Addr = netip.AddrFrom4([4]byte{127, 0, 0, 1})
+	remoteIPv4Addr1  = netip.AddrFrom4([4]byte{10, 0, 0, 3})
 )
 
 func newTestContext(t *testing.T) *testContext {
@@ -316,7 +315,7 @@ func TestOutboundNATRedirect(t *testing.T) {
 	tbl.Rules[ruleIdx+1].Target = &stack.AcceptTarget{}
 	ipt.ReplaceTable(stack.NATID, tbl, false /* ipv6 */)
 
-	dialFunc := func(protocol, address string) (net.Conn, error) {
+	dialFunc := func(dialCtx context.Context, protocol, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
 			return nil, fmt.Errorf("unable to parse address: %s, err: %s", address, err)
@@ -345,16 +344,16 @@ func TestOutboundNATRedirect(t *testing.T) {
 		// Dial with an explicit source address bound so that the redirect rule will
 		// be able to correctly redirect these packets.
 		localAddr := tcpip.FullAddress{Addr: localIPv4Addr1}
-		return gonet.DialTCPWithBind(context.Background(), ctx.localStack, localAddr, remoteAddress, ipv4.ProtocolNumber)
+		return gonet.DialTCPWithBind(dialCtx, ctx.localStack, localAddr, remoteAddress, ipv4.ProtocolNumber)
 	}
 
 	httpClient := &http.Client{
 		Transport: &http.Transport{
-			Dial: dialFunc,
+			DialContext: dialFunc,
 		},
 	}
 
-	serverURL := fmt.Sprintf("http://%s/", net.JoinHostPort(net.IP(remoteIPv4Addr1.AsSlice()).String(), strconv.Itoa(remoteServerPort)))
+	serverURL := fmt.Sprintf("http://%s/", net.JoinHostPort(remoteIPv4Addr1.String(), strconv.Itoa(remoteServerPort)))
 	response, err := httpClient.Get(serverURL)
 	if err != nil {
 		t.Fatalf("httpClient.Get(\"/\") failed: %s", err)

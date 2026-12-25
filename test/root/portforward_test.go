@@ -57,13 +57,45 @@ func TestPortForwardLocalMode(t *testing.T) {
 		t.Fatalf("failed to wait for redis server to be up: %v", err)
 	}
 
+	rootDir, err := server.RootDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	argsForPort := func(port int) []string {
+		return []string{"-root", rootDir, "port-forward", server.ID(), fmt.Sprintf("%d:%d", port, redisPort)}
+	}
+	t.Run("PortInUse", func(t *testing.T) {
+		l, err := net.Listen("tcp", ":0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		port := l.Addr().(*net.TCPAddr).Port
+		stdout, err := exec.CommandContext(ctx, specutils.ExePath, argsForPort(port)...).Output()
+		if ctx.Err() != nil {
+			t.Fatalf("port-forward did not exit before timeout: %v", ctx.Err())
+		}
+		exitErr, ok := err.(*exec.ExitError)
+		if !ok || exitErr.ExitCode() <= 0 {
+			t.Fatalf("port-forward returned %v, want nonzero exit status; stdout: %q", err, stdout)
+		}
+		if !bytes.Contains(exitErr.Stderr, []byte("bind: address already in use")) {
+			t.Errorf("stderr = %q, want a bind error", exitErr.Stderr)
+		}
+		if bytes.Contains(stdout, []byte("Forwarding local port")) {
+			t.Errorf("unexpected readiness message on stdout: %q", stdout)
+		}
+	})
+
 	localPort, err := getUnusedPort()
 	if err != nil {
 		t.Fatalf("failed to pick unused port: %v", err)
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	pf, err := newPortForwardProcess(ctx, server, localPort, redisPort)
+	pf, err := startPortForwardPorcess(ctx, argsForPort(localPort))
 	if err != nil {
 		t.Fatalf("failed to create port forward process: %v", err)
 	}
@@ -211,15 +243,6 @@ func waitForReply(ctx context.Context, server *dockerutil.Container, want string
 type portForwardProcess struct {
 	cmd *exec.Cmd
 	buf bytes.Buffer
-}
-
-func newPortForwardProcess(ctx context.Context, c *dockerutil.Container, localPort, containerPort int) (*portForwardProcess, error) {
-	rootDir, err := c.RootDirectory()
-	if err != nil {
-		return nil, err
-	}
-	args := []string{"-root", rootDir, "port-forward", c.ID(), fmt.Sprintf("%d:%d", localPort, containerPort)}
-	return startPortForwardPorcess(ctx, args)
 }
 
 func newPortForwardStreamProcess(ctx context.Context, c *dockerutil.Container, uds string, containerPort int) (*portForwardProcess, error) {
