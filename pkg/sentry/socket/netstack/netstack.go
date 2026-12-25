@@ -1955,6 +1955,12 @@ func (s *sock) getSockOptPacket(t *kernel.Task, ep commonEndpoint, name int, out
 		default:
 			return nil, syserr.ErrInvalidArgument
 		}
+	case linux.PACKET_RESERVE:
+		v, err := ep.GetSockOptInt(tcpip.PacketMMapReserveOption)
+		if err != nil {
+			return nil, syserr.TranslateNetstackError(err)
+		}
+		return truncateInt32Result(primitive.Int32(v), outLen)
 	case linux.PACKET_STATISTICS:
 		var tps tcpip.TpacketStats
 		if err := ep.GetSockOpt(&tps); err != nil {
@@ -3745,9 +3751,12 @@ func interfaceIoctl(ctx context.Context, _ usermem.IO, arg int, ifr *linux.IFReq
 			if addr.Family != linux.AF_INET {
 				continue
 			}
+			clear(ifr.Data[:linux.SockAddrInetSize])
+			hostarch.ByteOrder.PutUint16(ifr.Data[:2], linux.AF_INET)
 			copy(ifr.Data[4:8], addr.Addr)
-			break
+			return nil
 		}
+		return syserr.ErrAddressNotAvailable
 
 	case linux.SIOCGIFMETRIC:
 		// Gets the metric of the device. As per netdevice(7), this

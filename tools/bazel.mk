@@ -23,6 +23,9 @@
 ##
 ##     USER                   - The in-container user.
 ##     DOCKER_RUN_OPTIONS     - Options for the container (default: --privileged, required for tests).
+##     DOCKER_EXTRA_RUN_OPTIONS - Options appended to DOCKER_RUN_OPTIONS (e.g. extra mounts).
+##                                Applied when the container starts; run
+##                                `make bazel-shutdown` after changing them.
 ##     DOCKER_NAME            - The container name (default: gvisor-bazel-HASH).
 ##     DOCKER_HOSTNAME        - The container name (default: same as DOCKER_NAME).
 ##     DOCKER_PRIVILEGED      - Docker privileged flags (default: --privileged).
@@ -41,10 +44,8 @@
 ##                              (default: no device file is exposed).
 ##
 ##   To opt out of these wrappers, set DOCKER_BUILD=false.
-ifneq ($(MAKECMDGOALS),)
-ifeq ($(filter-out help testlogs,$(MAKECMDGOALS)),)
+ifeq ($(MAKECMDGOALS),help)
 DOCKER_BUILD := false
-endif
 endif
 DOCKER_BUILD ?= true
 ifeq ($(DOCKER_BUILD),true)
@@ -93,6 +94,7 @@ DOCKER_CONFIG ?= /etc/docker/daemon.json
 DOCKER_CLI_PATH ?= docker
 DEVICE_FILE ?=
 PRE_BAZEL_INIT ?=
+DOCKER_EXTRA_RUN_OPTIONS ?=
 
 # If `GO_REPOSITORY_USE_HOST_CACHE` is set to `1`, Go environment variables
 # are passed through to the build container and work as they do with
@@ -340,7 +342,7 @@ endif
 	  -v "$(CURDIR):$(CURDIR)" \
 	  --workdir "$(CURDIR)" \
 	  --pid=host \
-	  $(DOCKER_RUN_OPTIONS) \
+	  $(DOCKER_RUN_OPTIONS) $(DOCKER_EXTRA_RUN_OPTIONS) \
 	  gvisor.dev/images/builder \
 	  bash -c "set -x; tail -f --pid=\$$($(BAZEL) info server_pid) /dev/null"
 else
@@ -407,11 +409,3 @@ clean: ## Cleans the bazel cache.
 
 runsc-race:
 	@$(call build,--config=race runsc:runsc-race)
-
-testlogs: ## Returns the most recent set of test logs.
-	@if test -f .build_events.json; then \
-	  cat .build_events.json | jq -r \
-	    'select(.testSummary?.overallStatus? | tostring | test("(FAILED|FLAKY|TIMEOUT)")) | "\(.id.testSummary.label) \(.testSummary.failed[].uri)"' | \
-	    sed -e 's|file://||'; \
-	fi
-.PHONY: testlogs

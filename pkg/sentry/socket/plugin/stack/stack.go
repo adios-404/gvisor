@@ -114,6 +114,8 @@ func (*Stack) SetIPv6KeepAddrOnDown(bool) error {
 }
 
 // TCPReceiveBufferSize implements inet.Stack.TCPReceiveBufferSize.
+//
+// A write of tcp_rmem reads the sizes before it changes them.
 func (*Stack) TCPReceiveBufferSize() (inet.TCPBufferSize, error) {
 	return inet.TCPBufferSize{}, linuxerr.EACCES
 }
@@ -124,6 +126,8 @@ func (*Stack) SetTCPReceiveBufferSize(inet.TCPBufferSize) error {
 }
 
 // TCPSendBufferSize implements inet.Stack.TCPSendBufferSize.
+//
+// A write of tcp_wmem reads the sizes before it changes them.
 func (*Stack) TCPSendBufferSize() (inet.TCPBufferSize, error) {
 	return inet.TCPBufferSize{}, linuxerr.EACCES
 }
