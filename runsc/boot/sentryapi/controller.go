@@ -19,6 +19,7 @@ import (
 	gtime "time"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+
 	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
 	"gvisor.dev/gvisor/pkg/urpc"
@@ -28,6 +29,18 @@ import (
 
 // ContMgrRootContainerStart starts a new sandbox with a root container.
 const ContMgrRootContainerStart = "containerManager.StartRoot"
+
+// StartRootArgs contains arguments to the StartRoot method.
+type StartRootArgs struct {
+	// CID is the ID of the root container.
+	CID string
+
+	// FilePayload contains, in order:
+	// 1. optional FD parking socket (Sentry's end). See `//runsc/fdparking`.
+	// (That's it for now, there's just one FD, but this comment is written as
+	// a list because order matters and more FDs might be added here later.)
+	urpc.FilePayload
+}
 
 // ContMgrProcesses lists processes running in a container.
 const ContMgrProcesses = "containerManager.Processes"
@@ -65,8 +78,7 @@ type StartArgs struct {
 	IsDevIoFilePresent bool
 
 	// GoferMountConfs contains information about how the gofer mounts have been
-	// configured. The first entry is for rootfs and the following entries are
-	// for bind mounts in Spec.Mounts (in the same order).
+	// configured, in the order that [specutils.MountConfs] takes them.
 	GoferMountConfs []specutils.GoferMountConf
 
 	// IsRootfsUpperTarFilePresent indicates whether the rootfs upper tar file is present.
@@ -113,17 +125,19 @@ const ContMgrRestore = "containerManager.Restore"
 // RestoreOpts contains options related to restoring a container's file system.
 type RestoreOpts struct {
 	// FilePayload contains, in order:
-	// 1. checkpoint state file.
-	// 2. optional checkpoint pages metadata file.
-	// 3. optional checkpoint pages file.
-	// 4. optional platform device file.
+	// 1. optional FD parking socket (Sentry's end). See `//runsc/fdparking`.
+	// 2. checkpoint state file.
+	// 3. optional checkpoint pages metadata file.
+	// 4. optional checkpoint pages file.
+	// 5. optional platform device file.
 	urpc.FilePayload
-	HavePagesFile  bool
-	HaveDeviceFile bool
-	Background     bool
+	HavePagesFile       bool
+	HaveDeviceFile      bool
+	HaveFDParkingSocket bool
+	Background          bool
 
-	// If UseCheckpointGofer is true, the first file in FilePayload is a Unix
-	// domain socket connected to a URPC server implementing
+	// If UseCheckpointGofer is true, the checkpoint files in FilePayload are
+	// instead one Unix domain socket connected to a URPC server implementing
 	// stateipc.AsyncFileServer and providing checkpoint files. In this case,
 	// RestoreOpts.HavePagesFile is unknown and must be determined by
 	// containerManager.Restore.
@@ -169,6 +183,9 @@ type WaitPIDArgs struct {
 
 // ContMgrWaitCheckpoint waits for the next Kernel checkpoint to complete.
 const ContMgrWaitCheckpoint = "containerManager.WaitCheckpoint"
+
+// ContMgrWaitResume waits for the latest checkpoint resume to complete.
+const ContMgrWaitResume = "containerManager.WaitResume"
 
 // ContMgrWaitRestore waits for the Kernel restore to complete.
 const ContMgrWaitRestore = "containerManager.WaitRestore"
@@ -252,6 +269,10 @@ const ContMgrCreateTraceSession = "containerManager.CreateTraceSession"
 type CreateTraceSessionArgs struct {
 	Config seccheck.SessionConfig
 	Force  bool
+	// SinkIndexes holds the index in Config.Sinks of the sink for each endpoint
+	// in FilePayload, in the same order. Sinks that have no endpoint have no
+	// entry.
+	SinkIndexes []int
 	urpc.FilePayload
 }
 
@@ -263,6 +284,15 @@ const ContMgrListTraceSessions = "containerManager.ListTraceSessions"
 
 // ContMgrProcfsDump dumps sandbox procfs state.
 const ContMgrProcfsDump = "containerManager.ProcfsDump"
+
+// ContMgrDrainDentryCache drains unused dentries for a container path.
+const ContMgrDrainDentryCache = "containerManager.DrainDentryCache"
+
+// DrainDentryCacheArgs identifies a filesystem in a container's init process view.
+type DrainDentryCacheArgs struct {
+	ContainerID string
+	Path        string
+}
 
 // ContMgrMount mounts a filesystem in a container.
 const ContMgrMount = "containerManager.Mount"

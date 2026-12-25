@@ -66,7 +66,9 @@ go_library(
         "//pkg/state/statefile",
         "//pkg/unet",
         "//pkg/urpc",
+        "//runsc/boot/pprof",
         "//runsc/boot/sentryapi",
+        "//runsc/client",
         "//runsc/cmd/metricserver/metricservercmd",
         "//runsc/cmd/nvproxy",
         "//runsc/cmd/sandboxsetup",
@@ -79,6 +81,7 @@ go_library(
         "//runsc/gofer/fs",
         "//runsc/gofer/fs/extension",
         "//runsc/gofer/fs/filter",
+        "//runsc/gofer/net/egressfilter",
         "//runsc/gvisorbinaries",
         "//runsc/metricserver/containermetrics",
         "//runsc/mitigate",
@@ -101,6 +104,7 @@ go_test(
     srcs = [
         "bootposture_test.go",
         "capability_test.go",
+        "debug_test.go",
         "delete_test.go",
         "do_test.go",
         "exec_test.go",
@@ -111,9 +115,11 @@ go_test(
         "mitigate_test.go",
         "passfd_test.go",
         "pidfile_test.go",
+        "ps_test.go",
         "read_test.go",
         "sandboxexec_test.go",
         "spec_test.go",
+        "statefile_fixture_test.go",
         "statefile_test.go",
         "tar_test.go",
     ],
@@ -122,6 +128,11 @@ go_test(
         "//runsc",  # keep
     ],
     embed = [":cmd"],
+    # TODO: Find why runsc's re-exec into a new user namespace sometimes fails
+    # with EPERM as an unprivileged user on the BuildBuddy executors, then run
+    # these tests unprivileged again. Privileged, they run as root and do not
+    # cover that path.
+    privileged = True,
     deps = [
         "//pkg/abi/linux",
         "//pkg/control/server",
@@ -143,6 +154,8 @@ go_test(
         "//runsc/config",
         "//runsc/container",
         "//runsc/flag",
+        "//runsc/gofer/fs/filter",
+        "//runsc/gofer/net/egressfilter",
         "//runsc/gvisorbinaries",
         "//runsc/mitigate",
         "//runsc/sandbox",

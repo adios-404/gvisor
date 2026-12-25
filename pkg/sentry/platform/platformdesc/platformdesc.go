@@ -22,6 +22,7 @@ import (
 	"sort"
 
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/fd"
 )
 
@@ -34,6 +35,12 @@ type Requirements struct {
 	// FrequentHostThreadWakeups indicates that the platform wakes sleeping
 	// host threads at a very high rate.
 	FrequentHostThreadWakeups bool
+
+	// ParkedFDPredicate describes the one host FD that each instance of the
+	// platform parks, in the predicate format of `//runsc/fdparking`.
+	// Empty if the platform doesn't need to park FDs.
+	// See `platform.Options.ParkFD`.
+	ParkedFDPredicate string
 }
 
 // Desc describes a platform.
@@ -51,6 +58,9 @@ type Desc struct {
 var descs = map[string]Desc{
 	"kvm": {
 		Device: "/dev/kvm",
+		Requirements: Requirements{
+			ParkedFDPredicate: "anon_inode:kvm-vm",
+		},
 	},
 	"ptrace": {
 		Requirements: Requirements{
@@ -94,7 +104,7 @@ func (d Desc) OpenDevice(devicePath string) (*fd.FD, error) {
 	if devicePath == "" {
 		devicePath = d.Device
 	}
-	f, err := fd.Open(devicePath, unix.O_RDWR, 0)
+	f, err := fd.Open(devicePath, unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("error opening %s: %v", devicePath, err)
 	}

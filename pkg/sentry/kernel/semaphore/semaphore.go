@@ -563,6 +563,10 @@ func (s *Set) countWaiters(num int32, creds *auth.Credentials, pred func(w *wait
 		return 0, linuxerr.EACCES
 	}
 
+	if s.dead {
+		return 0, linuxerr.EIDRM
+	}
+
 	sem := s.findSem(num)
 	if sem == nil {
 		return 0, linuxerr.ERANGE
@@ -684,10 +688,15 @@ func (s *Set) executeOps(ctx context.Context, ops []linux.Sembuf, pid int32) (ch
 
 	// All operations succeeded, apply them.
 	// TODO(gvisor.dev/issue/137): handle undo operations.
-	for i, v := range tmpVals {
-		s.sems[i].value = v
+	for _, op := range ops {
+		sem := &s.sems[op.SemNum]
+		sem.value = tmpVals[op.SemNum]
+		sem.pid = pid
+	}
+	// A multi-operation waiter may now hit an error before reaching the
+	// semaphore on which it blocked.
+	for i := range s.sems {
 		s.sems[i].wakeWaiters()
-		s.sems[i].pid = pid
 	}
 	s.opTime = ktime.NowFromContext(ctx)
 	return nil, 0, nil
@@ -718,11 +727,12 @@ func (s *Set) Destroy() {
 	// Notify all waiters. They will fail on the next attempt to execute
 	// operations and return error.
 	s.dead = true
-	for _, s := range s.sems {
-		for w := s.waiters.Front(); w != nil; w = w.Next() {
+	for i := range s.sems {
+		waiters := &s.sems[i].waiters
+		for w := waiters.Front(); w != nil; w = w.Next() {
 			w.ch <- struct{}{}
 		}
-		s.waiters.Reset()
+		waiters.Reset()
 	}
 }
 

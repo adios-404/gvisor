@@ -26,6 +26,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/sandboxexec/sandbox"
 )
@@ -46,8 +47,8 @@ func wantIDMappings(containerID, hostID uint32) []specs.LinuxIDMapping {
 	mappings := []specs.LinuxIDMapping{
 		{ContainerID: containerID, HostID: hostID, Size: 1},
 	}
-	// Running as root, the gofer needs container 0 mapped to host 0 as well.
-	if os.Getuid() == 0 && containerID != 0 {
+	// Running as root, the sandbox maps container 0 to host 0 as well.
+	if os.Getuid() == 0 && os.Geteuid() == 0 && containerID != 0 {
 		mappings = append(mappings, specs.LinuxIDMapping{ContainerID: 0, HostID: 0, Size: 1})
 	}
 	return mappings
@@ -302,6 +303,51 @@ func TestSandboxOptionsSudoIDs(t *testing.T) {
 	}
 }
 
+func TestSandboxOptionsAsRoot(t *testing.T) {
+	testutil.RunTestsAsRoot(t, "TestSandboxOptions", "TestSandboxOptionsSudoIDs", "TestSandboxOptionsRootWithoutSudo")
+}
+
+// TestSandboxOptionsRootWithoutSudo checks that root without SUDO_UID and
+// SUDO_GID cannot run the command as another user, and that the rejected
+// command line creates no host directory.
+func TestSandboxOptionsRootWithoutSudo(t *testing.T) {
+	if os.Getuid() != 0 || os.Geteuid() != 0 {
+		t.Skip("needs root; TestSandboxOptionsAsRoot runs it as root")
+	}
+	for _, tc := range []struct {
+		name    string
+		uid     int
+		gid     int
+		wantErr string
+	}{
+		{name: "UID", uid: 1234, gid: -1, wantErr: "--uid 1234 as root requires SUDO_UID"},
+		{name: "GID", uid: -1, gid: 5678, wantErr: "--gid 5678 as root requires SUDO_GID"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, key := range []string{"SUDO_UID", "SUDO_GID"} {
+				t.Setenv(key, "")
+				if err := os.Unsetenv(key); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dir := filepath.Join(t.TempDir(), "new")
+			cfg := bwrapConfig{
+				UnshareUser: true,
+				UID:         tc.uid,
+				GID:         tc.gid,
+				HostDirs:    []HostDir{{Path: dir, Perms: 0700}},
+				runscConfig: &config.Config{},
+			}
+			if _, err := cfg.prepareSandbox(); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("prepareSandbox() = %v, want error containing %q", err, tc.wantErr)
+			}
+			if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("host directory after rejected IDs: got %v, want %v", err, os.ErrNotExist)
+			}
+		})
+	}
+}
+
 func TestParseArgs(t *testing.T) {
 	mntSrc, err := os.MkdirTemp("", "src")
 	if err != nil {
@@ -427,6 +473,10 @@ func TestSubDirPath(t *testing.T) {
 
 // TestParseFlags tests the parsing of bwrap flags.
 func TestParseFlags(t *testing.T) {
+	t.Setenv("GOMAXPROCS", "")
+	if err := os.Unsetenv("GOMAXPROCS"); err != nil {
+		t.Fatal(err)
+	}
 	// mntSrc is a host directory for --bind and --ro-bind sources.
 	mntSrc := t.TempDir()
 	// rootBind is the mount --ro-bind / / produces.
@@ -495,6 +545,16 @@ func TestParseFlags(t *testing.T) {
 			name:        "Userns",
 			args:        []string{"--userns", "3", "bash"},
 			errContains: "--userns is currently not supported by runsc",
+		},
+		{
+			name:        "ReservedUID",
+			args:        []string{"--unshare-user", "--uid", "4294967295", "bash"},
+			errContains: "Invalid uid 4294967295",
+		},
+		{
+			name:        "ReservedGID",
+			args:        []string{"--unshare-user", "--gid", "4294967295", "bash"},
+			errContains: "Invalid gid 4294967295",
 		},
 		{
 			name:        "ShareNet",
@@ -889,6 +949,77 @@ func TestParseFlags(t *testing.T) {
 				GID:  -1,
 				Args: []string{"bash"},
 			},
+		},
+		{
+			name: "Version",
+			args: []string{"--version"},
+			wantCfg: &bwrapConfig{
+				Env:          os.Environ(),
+				UID:          -1,
+				GID:          -1,
+				PrintVersion: true,
+			},
+		},
+		{
+			// parseBwrapArgs stops at --version, so it checks neither the
+			// later arguments nor the pending --perms. runsc's own flag parser
+			// still rejects unknown options there.
+			name: "VersionStopsParsing",
+			args: []string{"--chdir", "/tmp", "--perms", "0700", "--version", "--unknown", "--bind"},
+			wantCfg: &bwrapConfig{
+				Env:          os.Environ(),
+				UID:          -1,
+				GID:          -1,
+				Chdir:        "/tmp",
+				PrintVersion: true,
+			},
+		},
+		{
+			// --version as the value of a flag is not the --version flag.
+			name: "VersionAsFlagValue",
+			args: []string{"--chdir", "--version", "bash"},
+			wantCfg: &bwrapConfig{
+				Env:   os.Environ(),
+				UID:   -1,
+				GID:   -1,
+				Chdir: "--version",
+				Args:  []string{"bash"},
+			},
+		},
+		{
+			name: "VersionInCommand",
+			args: []string{"bash", "--version"},
+			wantCfg: &bwrapConfig{
+				Env:  os.Environ(),
+				UID:  -1,
+				GID:  -1,
+				Args: []string{"bash", "--version"},
+			},
+		},
+		{
+			name: "VersionAfterDelimiter",
+			args: []string{"--", "--version"},
+			wantCfg: &bwrapConfig{
+				Env:  os.Environ(),
+				UID:  -1,
+				GID:  -1,
+				Args: []string{"--version"},
+			},
+		},
+		{
+			name:        "SingleDashVersion",
+			args:        []string{"-version"},
+			errContains: "Unknown option: -version",
+		},
+		{
+			name:        "VersionWithValue",
+			args:        []string{"--version=true"},
+			errContains: "Unknown option: --version=true",
+		},
+		{
+			name:        "VersionAfterUnknownFlag",
+			args:        []string{"--unknown", "--version"},
+			errContains: "Unknown option: --unknown",
 		},
 		{
 			name:        "MissingDirArg",
