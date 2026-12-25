@@ -1574,11 +1574,6 @@ func (s *sender) detectSpuriousRecovery(hasDSACK bool, tsEchoReply uint32) {
 		return
 	}
 
-	// Eifel detection needs a usable timestamp echo (RFC 3522 Section 3.2).
-	if !s.ep.SendTSOk || tsEchoReply == 0 {
-		return
-	}
-
 	// See: https://datatracker.ietf.org/doc/html/rfc3522#section-3.2 Step 4
 	//
 	// If the value of the Timestamp Echo Reply field of the acceptable ACK's
