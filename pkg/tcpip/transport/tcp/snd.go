@@ -1290,8 +1290,10 @@ func (s *sender) undoSpuriousRecovery(ackedPackets int) {
 		s.Ssthresh = s.pipePrev
 	}
 	// Outstanding can be negative while an ACK for data sent before an
-	// RTO is processed. FlightSize is never negative.
-	s.SndCwnd = max(s.Outstanding, 0) + min(ackedPackets, InitialCwnd)
+	// RTO is processed. FlightSize is never negative. ackedPackets is 0 if
+	// the exit ACK covers only packets that were already SACKed. Count it
+	// as 1, because a window of 0 would stop the sender for good.
+	s.SndCwnd = max(s.Outstanding, 0) + min(max(ackedPackets, 1), InitialCwnd)
 	s.pipePrev = 0
 	s.cc.PostRecovery()
 }

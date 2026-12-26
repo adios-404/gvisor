@@ -1571,6 +1571,39 @@ func TestEifelGenuineLossInSpuriousRecovery(t *testing.T) {
 	}
 }
 
+// TestEifelExitAckOfSACKedPackets ends a spurious recovery with an ACK that
+// covers only packets that were already SACKed, so it takes nothing out of
+// flight. The RFC 4015 Eifel response must leave a window to send with.
+func TestEifelExitAckOfSACKedPackets(t *testing.T) {
+	e := newEifelTest(t, 6, true /* rack */)
+	const flight = 5
+	e.write(0, flight*maxPayload)
+	original := e.packet(0)
+	for i := 1; i < flight; i++ {
+		e.packet(i * maxPayload)
+	}
+	// The first packet is late, so RACK resends it.
+	e.clock.Advance(5 * time.Millisecond)
+	e.ack(0, original, header.SACKBlock{Start: e.c.IRS.Add(1 + maxPayload), End: e.c.IRS.Add(1 + flight*maxPayload)})
+	e.packet(0)
+	// It arrives. The peer acknowledges it alone, then the SACKed packets.
+	e.ack(maxPayload, original)
+	stats := e.c.Stack().Stats().TCP
+	if got := stats.SpuriousRecovery.Value(); got != 1 {
+		t.Fatalf("spurious recoveries = %d, want 1", got)
+	}
+	state := e.ack(flight*maxPayload, original)
+	if got := e.info().CcState; got != tcpip.Open {
+		t.Fatalf("after the last ACK: state = %v, want Open", got)
+	}
+	if state.SndCwnd != 1 {
+		t.Errorf("SndCwnd = %d, want 1", state.SndCwnd)
+	}
+	// New data still goes out.
+	e.write(flight*maxPayload, len(e.data))
+	e.packet(flight * maxPayload)
+}
+
 // TestTailLossProbeResponseIsKept repairs a lost tail packet with a tail loss
 // probe, after the peer has sent a DSACK. The RFC 4015 Eifel response must not
 // reverse the probe's loss response (RFC 8985 section 7.4.2).
