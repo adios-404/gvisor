@@ -17,7 +17,6 @@ package tcp
 import (
 	"fmt"
 	"math"
-	"slices"
 	"testing"
 	"time"
 
@@ -625,57 +624,6 @@ func TestRACKPTODuration(t *testing.T) {
 			clock.Advance(time.Nanosecond)
 			if expirations != 1 {
 				t.Fatalf("probe expirations at PTO = %d, want 1", expirations)
-			}
-		})
-	}
-}
-
-// TestSplitAtSACKBlock checks where a segment sent as several packets is split
-// for a SACK block that covers part of it.
-func TestSplitAtSACKBlock(t *testing.T) {
-	// The segment starts at 100 and holds four packets of 10 bytes and one
-	// of 5.
-	const seq = 100
-	for _, test := range []struct {
-		name  string
-		block header.SACKBlock
-		want  []int
-	}{
-		{"covers all", header.SACKBlock{Start: 100, End: 145}, []int{45}},
-		{"covers all and more", header.SACKBlock{Start: 90, End: 200}, []int{45}},
-		{"ends inside a packet", header.SACKBlock{Start: 100, End: 125}, []int{20, 25}},
-		{"ends inside the first packet", header.SACKBlock{Start: 100, End: 105}, []int{45}},
-		{"starts at a packet", header.SACKBlock{Start: 120, End: 145}, []int{20, 25}},
-		{"starts inside a packet", header.SACKBlock{Start: 125, End: 145}, []int{30, 15}},
-		{"starts inside the last packet", header.SACKBlock{Start: 142, End: 145}, []int{45}},
-		{"after the segment", header.SACKBlock{Start: 150, End: 160}, []int{45}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			clock := faketime.NewManualClock()
-			ctx := newRACKTestContext(clock, 0)
-			defer ctx.cleanup()
-			ctx.snd.ep.mu.Lock()
-			defer ctx.snd.ep.mu.Unlock()
-			ctx.snd.MaxPayloadSize = 10
-			seg := newOutgoingSegment(stack.TransportEndpointID{}, clock, buffer.MakeWithView(buffer.NewViewSize(45)), 0)
-			seg.sequenceNumber = seq
-			seg.xmitCount = 1
-			ctx.snd.writeList.PushBack(seg)
-
-			ctx.snd.splitAtSACKBlock(seg, test.block)
-
-			var got []int
-			next := seqnum.Value(seq)
-			for s := ctx.snd.writeList.Front(); s != nil; s = s.Next() {
-				ctx.segs = append(ctx.segs, s)
-				if s.sequenceNumber != next {
-					t.Errorf("segment at %d, want %d", s.sequenceNumber, next)
-				}
-				got = append(got, s.payloadSize())
-				next = s.sequenceNumber.Add(seqnum.Size(s.payloadSize()))
-			}
-			if !slices.Equal(got, test.want) {
-				t.Errorf("segment sizes %v, want %v", got, test.want)
 			}
 		})
 	}

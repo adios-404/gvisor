@@ -1414,21 +1414,19 @@ func (s *sender) walkSACK(rcvdSeg *segment, hasDSACK bool) {
 	seg := s.writeList.Front()
 	for _, sb := range sackBlocks {
 		for ; seg != nil && seg.sequenceNumber.LessThan(sb.End) && seg.xmitCount != 0; seg = seg.Next() {
-			if seg.acked {
+			if seg.acked || seg.sequenceNumber.LessThan(sb.Start) {
 				continue
 			}
-			// Sent segments are contiguous, so seg ends where the next
-			// one starts.
-			if next := seg.Next(); next != nil && next.xmitCount != 0 && next.sequenceNumber.LessThanEq(sb.Start) {
-				continue
-			}
-			s.splitAtSACKBlock(seg, sb)
-			// The block may still end inside the last packet of the
-			// segment, which then does not count as acknowledged.
 			segEnd := seg.sequenceNumber.Add(seqnum.Size(seg.payloadSize()))
-			if sb.Start.LessThanEq(seg.sequenceNumber) && segEnd.LessThanEq(sb.End) {
+			covered := segEnd.LessThanEq(sb.End)
+			// A block can end inside a segment sent as several packets.
+			// The segment is then not acknowledged, but RACK uses the
+			// first such report to find the losses before it.
+			if covered || s.rc.FACK.LessThan(segEnd) {
 				s.rc.update(seg, rcvdSeg)
 				s.rc.detectReorder(seg)
+			}
+			if covered {
 				seg.acked = true
 				s.SackedOut += s.pCount(seg, s.MaxPayloadSize)
 			}
@@ -1469,27 +1467,6 @@ func (s *sender) clearSACKOnReneging(ack seqnum.Value) {
 // +checklocks:s.ep.mu
 func (s *sender) sackBlockInWindow(sb header.SACKBlock, ack seqnum.Value) bool {
 	return ack.LessThan(sb.Start) && s.SndUna.LessThan(sb.Start) && sb.End.LessThanEq(s.SndNxt)
-}
-
-// splitAtSACKBlock splits seg, a segment sent as packets of MaxPayloadSize
-// bytes, so that the packets sb covers form a segment of their own: seg if sb
-// covers the first packet of seg, else the next segment. A packet that sb
-// covers only in part counts as not covered. seg is not split if sb covers
-// all of it or none of its packets.
-//
-// +checklocks:s.ep.mu
-func (s *sender) splitAtSACKBlock(seg *segment, sb header.SACKBlock) {
-	mss := s.MaxPayloadSize
-	size := seg.payloadSize()
-	at := 0
-	if seg.sequenceNumber.LessThan(sb.Start) {
-		at = (int(seg.sequenceNumber.Size(sb.Start)) + mss - 1) / mss * mss
-	} else if sb.End.LessThan(seg.sequenceNumber.Add(seqnum.Size(size))) {
-		at = int(seg.sequenceNumber.Size(sb.End)) / mss * mss
-	}
-	if at > 0 && at < size {
-		s.splitSeg(seg, at)
-	}
 }
 
 // checkDSACK checks if a DSACK is reported.

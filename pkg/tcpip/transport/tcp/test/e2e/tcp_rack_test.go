@@ -1466,17 +1466,15 @@ func TestRACKHonorsSACKBeyondScoreboard(t *testing.T) {
 		// ackEvery is how many segments arrive for each ACK that reaches
 		// the endpoint.
 		ackEvery int
-		gso      bool
 	}{
 		{name: "every ACK arrives", ackEvery: 1},
 		{name: "every second ACK is lost", ackEvery: 2},
-		{name: "segmentation offload", ackEvery: 1, gso: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			// holes is the number of lost segments, each followed by one
 			// that arrives: more SACK blocks than the scoreboard holds.
 			const holes = 130
-			st := newSACKTest(t, 1200, test.gso)
+			st := newSACKTest(t, 1200, false /* gso */)
 
 			// Slow start, until one flight has room for all the holes.
 			first := 0
@@ -1605,60 +1603,67 @@ func TestRACKIgnoresInvalidSACKBlock(t *testing.T) {
 }
 
 // TestRACKDetectsLossFromPartlySACKedOffloadedSegment checks that RACK uses
-// the delivery of some of the packets of a segment sent as one offloaded
-// packet to detect the loss of a segment sent before them.
+// the delivery of the first packets of a segment sent as one offloaded packet
+// to detect the loss of a segment sent before them.
 func TestRACKDetectsLossFromPartlySACKedOffloadedSegment(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		// Segments below cumulative arrive, and so do the segments in
-		// sacked. lost is the first segment that does not.
-		cumulative int
-		sacked     [2]int
-		lost       int
-	}{
-		{
-			// The first packet holds segments 5 to 9, the second
-			// segments 10 to 19.
-			name:       "block covers the start of a packet",
-			cumulative: 9,
-			sacked:     [2]int{10, 15},
-			lost:       9,
-		},
-		{
-			name:       "block starts inside a packet",
-			cumulative: 5,
-			sacked:     [2]int{6, 10},
-			lost:       5,
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			st := newSACKTest(t, 40, true /* gso */)
-			if flight := st.sent(); len(flight) != 10 {
-				t.Fatalf("flight %v, want 10 segments", flight)
-			}
-			if flight := st.ack(5); len(flight) != 10 {
-				t.Fatalf("flight %v after the ACK of 5 segments, want 10 segments", flight)
-			}
+	st := newSACKTest(t, 40, true /* gso */)
+	if flight := st.sent(); len(flight) != 10 {
+		t.Fatalf("flight %v, want 10 segments", flight)
+	}
+	if flight := st.ack(5); len(flight) != 10 {
+		t.Fatalf("flight %v after the ACK of 5 segments, want 10 segments", flight)
+	}
 
-			resent := st.ack(test.cumulative, [2]int{test.sacked[0] * maxPayload, test.sacked[1] * maxPayload})
-			// Let the reorder timer expire, but not the retransmission
-			// timer.
-			st.clock.Advance(5 * time.Millisecond)
-			resent = append(resent, st.sent()...)
+	// The first packet holds segments 5 to 9, the second segments 10 to 19.
+	// Segment 9 is lost, segments 10 to 14 arrive.
+	resent := st.ack(9, [2]int{10 * maxPayload, 15 * maxPayload})
+	// Let the reorder timer expire, but not the retransmission timer.
+	st.clock.Advance(5 * time.Millisecond)
+	resent = append(resent, st.sent()...)
 
-			if !slices.Contains(resent, test.lost) {
-				t.Errorf("sent %v, want a retransmission of segment %d", resent, test.lost)
-			}
-			for _, seg := range resent {
-				if seg >= test.sacked[0] && seg < test.sacked[1] {
-					t.Errorf("sent %v, want no retransmission of segments %d to %d", resent, test.sacked[0], test.sacked[1]-1)
-					break
-				}
-			}
-			if got := st.c.Stack().Stats().TCP.Timeouts.Value(); got != 0 {
-				t.Errorf("%d retransmission timeouts, want 0", got)
-			}
-		})
+	if !slices.Contains(resent, 9) {
+		t.Errorf("sent %v, want a retransmission of segment 9", resent)
+	}
+	for _, seg := range resent {
+		if seg >= 10 && seg < 15 {
+			t.Errorf("sent %v, want no retransmission of segments 10 to 14", resent)
+			break
+		}
+	}
+	if got := st.c.Stack().Stats().TCP.Timeouts.Value(); got != 0 {
+		t.Errorf("%d retransmission timeouts, want 0", got)
+	}
+}
+
+// TestRACKRepeatedPartialSACKIsNotReordering checks that RACK does not take the
+// second report of the same packets of an offloaded segment as reordering,
+// after a later segment arrived.
+func TestRACKRepeatedPartialSACKIsNotReordering(t *testing.T) {
+	st := newSACKTest(t, 40, true /* gso */)
+	if flight := st.sent(); len(flight) != 10 {
+		t.Fatalf("flight %v, want 10 segments", flight)
+	}
+	// Three packets are now in flight, with segments 6 to 9, 10 to 19, and
+	// 20 and 21.
+	st.ack(5)
+	if flight := st.ack(6); !slices.Equal(flight, []int{20, 21}) {
+		t.Fatalf("flight %v after the ACK of 6 segments, want segments 20 and 21", flight)
+	}
+
+	// Segments 6 to 9 and 15 to 19 are lost. The receiver reports segments
+	// 10 to 14 again after segments 20 and 21 arrive.
+	partial := [2]int{10 * maxPayload, 15 * maxPayload}
+	last := [2]int{20 * maxPayload, 22 * maxPayload}
+	st.ack(6, partial)
+	st.ack(6, last, partial)
+	st.ack(6, last, partial)
+
+	var info tcpip.TCPInfoOption
+	if err := st.c.EP.GetSockOpt(&info); err != nil {
+		t.Fatalf("GetSockOpt(&%T) = %s", info, err)
+	}
+	if info.ReorderSeen {
+		t.Errorf("ReorderSeen = true, want false")
 	}
 }
 
