@@ -25,6 +25,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/refs"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checker"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
@@ -1354,6 +1355,85 @@ func TestSACKAfterTimeoutLeavesOutstanding(t *testing.T) {
 		}
 	default:
 		t.Error("the cumulative ACK of the first six segments was not processed")
+	}
+
+	// ACK the remaining data so the endpoint quiesces for the leak check.
+	ack(numPackets)
+}
+
+// TestSACKAfterTimeoutKeepsLaterSegmentOutstanding checks that a cumulative ACK
+// takes only the segments that it covers out of Outstanding. Segment 6 is
+// SACKed after a timeout and before its turn to be sent again, so Outstanding
+// does not count it. Segment 8 is SACKed after it was sent again, so
+// Outstanding counts it until it is cumulatively ACKed. The ACK of segment 6
+// must not remove segment 8.
+//
+// RACK is disabled: with it, the SACK starts a loss recovery, and SetPipe()
+// recomputes Outstanding.
+func TestSACKAfterTimeoutKeepsLaterSegmentOutstanding(t *testing.T) {
+	const numPackets = 9
+	var c *context.Context
+	var mu sync.Mutex
+	outstanding := make(map[seqnum.Value]int) // By SndUna.
+	probe := func(state *tcp.TCPEndpointState) {
+		mu.Lock()
+		defer mu.Unlock()
+		outstanding[state.Sender.SndUna] = state.Sender.Outstanding
+	}
+	clock := faketime.NewManualClock()
+	c = context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		EnableV6: true,
+		MTU:      uint32(mtu),
+		Clock:    clock,
+		Probe:    probe,
+	})
+	defer c.Cleanup()
+
+	e2e.SendAndReceiveWithSACK(t, c, maxPayload, numPackets, false /* enableRACK */)
+
+	seq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+	block := func(packet int) header.SACKBlock {
+		return header.SACKBlock{
+			Start: c.IRS.Add(seqnum.Size(1 + (packet-1)*maxPayload)),
+			End:   c.IRS.Add(seqnum.Size(1 + packet*maxPayload)),
+		}
+	}
+	// ack acknowledges the first packets and returns the Outstanding that
+	// results.
+	ack := func(packets int, blocks ...header.SACKBlock) int {
+		c.SendAckWithSACK(seq, packets*maxPayload, blocks)
+		c.Stack().Pause()
+		c.Stack().Resume()
+		mu.Lock()
+		defer mu.Unlock()
+		return outstanding[c.IRS.Add(seqnum.Size(1+packets*maxPayload))]
+	}
+	clock.Advance(100 * time.Millisecond)
+	ack(1)
+
+	// Only segment 6 of the rest arrives, and its ACK is lost. Wait for the
+	// retransmission timeout, which sends segment 2 again.
+	timeouts := c.Stack().Stats().TCP.Timeouts
+	for elapsed := time.Duration(0); timeouts.Value() == 0; elapsed += 10 * time.Millisecond {
+		if elapsed > time.Minute {
+			t.Fatal("no retransmission timeout within a minute")
+		}
+		clock.Advance(10 * time.Millisecond)
+	}
+	ack(2)           // Sends segments 3 and 4.
+	ack(4, block(6)) // Sends segments 5, 7, 8 and 9.
+	// Segment 8 arrives before segments 5 and 7.
+	if got, want := ack(4, block(8), block(6)), 4; got != want {
+		t.Errorf("got Sender.Outstanding = %d before the ACK of segment 6, want %d", got, want)
+	}
+	// Segment 5 fills the first hole. Segments 7, 8 and 9 stay outstanding.
+	if got, want := ack(6, block(8)), 3; got != want {
+		t.Errorf("got Sender.Outstanding = %d after the ACK of segment 6, want %d", got, want)
+	}
+	// Segment 7 fills the last hole. Only segment 9 stays outstanding.
+	if got, want := ack(8), 1; got != want {
+		t.Errorf("got Sender.Outstanding = %d after the ACK of segment 8, want %d", got, want)
 	}
 
 	// ACK the remaining data so the endpoint quiesces for the leak check.

@@ -90,6 +90,11 @@ type segment struct {
 
 	// lost indicates if the segment is marked as lost by RACK.
 	lost bool
+
+	// sackedInOutstanding is the number of packets of this segment that the
+	// sender still counts in Outstanding although the peer SACKed them. It is
+	// only valid while the scoreboard holds the segment as SACKed.
+	sackedInOutstanding int
 }
 
 func newIncomingSegment(id stack.TransportEndpointID, clock tcpip.Clock, pkt *stack.PacketBuffer) (*segment, error) {
